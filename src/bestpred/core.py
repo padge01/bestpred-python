@@ -165,7 +165,7 @@ class TestDays:
         yld[:, weigh < 1] = 0.
         yld[1:3, sample < 1] = 0.
         sample = np.where((sample < 1) & (yld[3] > 0.), 1, sample)
-        recorded = yld > 0.
+        recorded = ~(yld <= 0.)  # so a NaN counts as recorded, and shows in the results
         # Fat and protein from percent to yield. sic: the milk is not checked, so a day with a component percent but
         # no milk still gives a (zero) component yield.
         yld[1:3] = np.where(recorded[1:3], yld[0] * yld[1:3] / 100., yld[1:3])

@@ -145,30 +145,59 @@ async def test_every_tool_has_an_annotation_title():
                 assert tool.annotations.title == tool.title, tool.name
 
 
-def daily(cow: str = '') -> tuple[list[dict], float]:
+def daily() -> tuple[list[dict], float]:
     """A complete lactation of daily milk weights, and its total."""
     tests = [{'dim': d, 'milk': round(55 * d ** 0.20 * 2.718281828 ** (-0.0035 * d), 1)} for d in range(1, 306)]
     return tests, sum(t['milk'] for t in tests)
 
 
+def herd_csv(tests: list[dict]) -> str:
+    return 'ID,LACT,FDAT,DIM,MILK\n' + ''.join(f"7,2,03/01/26,{t['dim']},{t['milk']}\n" for t in tests)
+
+
+def table(result: dict) -> dict:
+    """The one row of a one-cow herd's table."""
+    header, row = result['table_csv'].splitlines()
+    return dict(zip(header.split(','), row.split(',')))
+
+
 async def test_daily_weights_all_count_unless_asked_to_match_usda():
     tests, total = daily()
+    first50 = bestpred([TestDay(**t) for t in tests[:50]], herdavg=(0, 0, 0, 0), agefac=(1, 1, 1, 1), cowid='H',
+                       parity=2, fresh='20260301')
     call = {'tests': tests, 'parity': 2, 'fresh': '2026-03-01'}
     async with Client(build_server()) as c:
         got = data(await c.call_tool('lactation', call))
         usda = data(await c.call_tool('lactation', {**call, 'match_usda': True}))
+        curve = data(await c.call_tool('expected_curve', {**call, 'match_usda': True}))
     assert got['milk_305'] == round(total) and got['tests'] == 305 and 'tests_not_used' not in got
-    assert usda['tests'] == 50 and usda['tests_not_used'] == 255
-    assert abs(usda['milk_305'] - total) > 100
+    assert usda['milk_305'] == round(first50.yields('actual')['milk']['305']) != round(total)
+    assert (usda['tests'], usda['tests_not_used'], usda['last_test_dim']) == (50, 255, 50)
+    assert curve['tests_not_used'] == 255
 
 
-async def test_a_herd_of_daily_weights_is_averaged_into_segments():
+async def test_a_herd_gives_each_cow_what_the_one_cow_tool_gives():
     tests, total = daily()
-    csv_text = 'ID,LACT,FDAT,DIM,MILK\n' + ''.join(f"7,2,03/01/26,{t['dim']},{t['milk']}\n" for t in tests)
+    tests = tests + [{'dim': 150, 'milk': 0.5}]  # a second row for a day: the first is kept, as USDA does
+    call = {'tests': tests, 'parity': 2, 'fresh': '2026-03-01'}
     async with Client(build_server(hosted=True)) as c:
-        got = data(await c.call_tool('herd_lactations', {'csv_text': csv_text}))
-        usda = data(await c.call_tool('herd_lactations', {'csv_text': csv_text, 'match_usda': True}))
-    assert 'averaged into segments' in got['test_days_note'] and 'milk_305' in got['table_csv']
-    row = dict(zip(*[line.split(',') for line in got['table_csv'].splitlines()]))
-    assert int(row['milk_305']) == round(total) and int(row['tests']) == 305
-    assert 'only the first 50' in usda['test_days_note'] and ',255' in usda['table_csv']
+        one = data(await c.call_tool('lactation', call))
+        one_usda = data(await c.call_tool('lactation', {**call, 'match_usda': True}))
+        herd = data(await c.call_tool('herd_lactations', {'csv_text': herd_csv(tests)}))
+        herd_usda = data(await c.call_tool('herd_lactations', {'csv_text': herd_csv(tests), 'match_usda': True}))
+    assert one['milk_305'] == round(total) != one_usda['milk_305']
+    assert int(table(herd)['milk_305']) == one['milk_305'] and 'test_days_note' not in herd
+    assert int(table(herd_usda)['milk_305']) == one_usda['milk_305']
+    assert table(herd_usda)['tests_not_used'] == '256'
+    assert '1 lactations have more than 50' in herd_usda['test_days_note']
+
+
+async def test_the_hosted_herd_tool_stops_when_its_time_is_up(monkeypatch, tmp_path):
+    from bestpred_mcp import server
+    monkeypatch.setattr(server, 'HOSTED_SECONDS', -1)
+    async with Client(build_server(hosted=True)) as c:
+        late = await c.call_tool('herd_lactations', {'csv_text': HERD})
+    assert late.is_error and 'ran out of time' in late.content[0].text
+    async with Client(build_server()) as c:  # on your own computer there is no limit
+        local = data(await c.call_tool('herd_lactations', {'csv_text': HERD, 'out_path': str(tmp_path / 'out.csv')}))
+    assert local['lactations'] == 2 and 'out_of_time' not in local

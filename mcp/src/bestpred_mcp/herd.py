@@ -6,11 +6,10 @@ from __future__ import annotations
 import csv
 import io
 import statistics
-import warnings
 from dataclasses import dataclass
 from datetime import date, datetime
 
-from bestpred import Settings, TestDay, age_factors, bestpred, segments
+from bestpred import Settings, TestDay, age_factors, bestpred
 from bestpred.core import MAXTD
 
 # USDA's 2-digit state codes (BESTPRED's ClimateRegions file), by postal code.
@@ -74,20 +73,22 @@ class Lactation:
     prev_days_open: int = 0
 
 
-def settings(units: str, match_usda: bool = False) -> Settings:
+def settings(units: str) -> Settings:
     u = units.strip().lower()
     if u not in ('lb', 'kg'):
         raise InputProblem("Units must be 'lb' or 'kg'.")
     p = 'P' if u == 'lb' else 'K'
-    return Settings(units_in=p, units_out=p, maxtd=MAXTD if match_usda else None)
+    return Settings(units_in=p, units_out=p)
+
+
+def tests_used(lac: Lactation, match_usda: bool) -> list[TestDay]:
+    """Every test day, or with `match_usda` the first 50 by days in milk: all USDA's program reads of a lactation."""
+    return lac.tests[:MAXTD] if match_usda else lac.tests
 
 
 def run(lac: Lactation, herd_avg: tuple[float, float, float, float], units: str, state: int,
-        match_usda: bool = False, average: bool = False):
-    """bestpred() for one lactation, with USDA's mature-equivalent factors when the cow's age and state are known.
-
-    Every test day is used. `match_usda` keeps only the first 50, as USDA's program does. `average` (for a herd, where
-    time matters) first averages daily weights into segments when there are more than 50: the same milk record."""
+        match_usda: bool = False):
+    """bestpred() for one lactation, with USDA's mature-equivalent factors when the cow's age and state are known."""
     if not lac.tests:
         raise InputProblem(f'Cow {lac.cow} has no usable test days (each needs days in milk above 0 and milk above 0).')
     if lac.parity < 1:
@@ -99,20 +100,19 @@ def run(lac: Lactation, herd_avg: tuple[float, float, float, float], units: str,
                              int(lac.prev_days_open))
     else:
         agefac = (1.0, 1.0, 1.0, 1.0)
-    tests = segments(lac.tests) if average and not match_usda else lac.tests
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', UserWarning)  # test days past the limit: summary() reports them
-        res = bestpred(tests, herdavg=herd_avg, agefac=agefac, cowid=lac.breed, fresh=lac.fresh.strftime('%Y%m%d'),
-                       parity=lac.parity, herdstate=f'{state:02d}', settings=settings(units, match_usda))
+    res = bestpred(tests_used(lac, match_usda), herdavg=herd_avg, agefac=agefac, cowid=lac.breed,
+                   fresh=lac.fresh.strftime('%Y%m%d'), parity=lac.parity, herdstate=f'{state:02d}',
+                   settings=settings(units))
     return res, me_known
 
 
 def summary(lac: Lactation, res, me_known: bool, units: str, match_usda: bool = False) -> dict:
     """The figures an agent should report, rounded as a DHI sheet shows them."""
     act, me = res.yields('actual'), res.yields('me')
+    used = tests_used(lac, match_usda)
     out = {
         'cow': lac.cow, 'parity': lac.parity, 'fresh': lac.fresh.isoformat(), 'tests': int(res.ntests[0]),
-        'last_test_dim': max(t.dim for t in lac.tests), 'units': units,
+        'last_test_dim': max(t.dim for t in used), 'units': units,
         'milk_305': round(act['milk']['305']), 'fat_305': round(act['fat']['305']),
         'protein_305': round(act['protein']['305']), 'milk_365': round(act['milk']['365']),
         'milk_to_date': round(act['milk']['to_date']),
@@ -123,8 +123,8 @@ def summary(lac: Lactation, res, me_known: bool, units: str, match_usda: bool = 
     if me_known:
         out.update({'milk_305_me': round(me['milk']['305']), 'fat_305_me': round(me['fat']['305']),
                     'protein_305_me': round(me['protein']['305'])})
-    if match_usda and len(lac.tests) > MAXTD:
-        out['tests_not_used'] = len(lac.tests) - MAXTD
+    if len(used) < len(lac.tests):
+        out['tests_not_used'] = len(lac.tests) - len(used)
     return out
 
 

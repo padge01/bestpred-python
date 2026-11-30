@@ -61,11 +61,12 @@ def lactations() -> dict:
                 times_weighed=int(g.integers(0, 4)), times_sampled=int(g.integers(0, 4))) for i in range(2, 364, 8)]
     odd += [TestDay(dim=0, milk=50.), TestDay(dim=400, milk=40., fat=3.), TestDay(dim=50, milk=0., fat=3.5, scs=2.),
             TestDay(dim=62, milk=-5., fat=3.5, protein=3., scs=2.), TestDay(dim=80, milk=60., scs=3., times_sampled=0)]
+    not_a_number = [test(i) for i in range(20, 300, 40)] + [TestDay(dim=310, milk=50., fat=float('nan'))]
     return {'none': [], 'one': [test(100)], 'weekly': [test(i) for i in range(3, 340, 7)],
             'daily, the first 50 kept': [test(i) for i in range(120)],
             'out of order': [test(i) for i in (200, 30, 364, 90)],
             'segments': segments, 'segments then tests': segments[:9] + [test(i) for i in range(150, 300, 11)],
-            'odd': odd}
+            'odd': odd, 'a value that is not a number': not_a_number}
 
 
 @pytest.mark.filterwarnings('ignore:only the first 50')

@@ -18,6 +18,7 @@ from . import __version__
 from .herd import (InputProblem, Lactation, breed_letter, curve, herd_summary, parse_date, read_herd, rows_to_csv, run,
                    state_code, summary)
 from bestpred import TestDay, age_factors
+from bestpred.core import MAXTD
 
 REPORT = (' Report these numbers as they are: they come from USDA\'s best prediction method (BESTPRED 2.0rc7), checked '
           'against USDA\'s own program. Never estimate a lactation yourself.')
@@ -46,6 +47,9 @@ class MilkTest(BaseModel):
 
 HerdAverage = Annotated[float, Field(description="The herd's 305-day mature-equivalent average; 0 if unknown (the "
                                                  'breed average is used)')]
+MatchUsda = Annotated[bool, Field(description=f"True to use only a lactation's first {MAXTD} test days, as USDA's own "
+                                              'program does: for comparing with official records. By default every '
+                                              'test day is used, so daily milk weights all count.')]
 
 
 def _lactation(tests: list[MilkTest], parity: int, fresh: str, breed: str, age_months: int | None,
@@ -76,13 +80,15 @@ def build_server(hosted: bool = False) -> MCPServer:
                           'collection rating.' + REPORT)
     def lactation(tests: list[MilkTest], parity: int, fresh: str, breed: str = 'H', age_months: int | None = None,
                   prev_days_open: int = 0, state: str = '', herd_milk: HerdAverage = 0, herd_fat: HerdAverage = 0,
-                  herd_protein: HerdAverage = 0, herd_scs: HerdAverage = 0, units: str = 'lb') -> dict:
+                  herd_protein: HerdAverage = 0, herd_scs: HerdAverage = 0, units: str = 'lb',
+                  match_usda: MatchUsda = False) -> dict:
         try:
             lac = _lactation(tests, parity, fresh, breed, age_months, prev_days_open)
-            res, me_known = run(lac, (herd_milk, herd_fat, herd_protein, herd_scs), units, state_code(state))
+            res, me_known = run(lac, (herd_milk, herd_fat, herd_protein, herd_scs), units, state_code(state),
+                                match_usda)
         except (InputProblem, ValueError) as e:
             raise ToolError(str(e)) from e
-        out = summary(lac, res, me_known, units)
+        out = summary(lac, res, me_known, units, match_usda)
         out.pop('cow')
         if not me_known:
             out['note'] = 'Mature equivalent not given: it needs age_months and state.'
@@ -92,10 +98,10 @@ def build_server(hosted: bool = False) -> MCPServer:
               description='A cow\'s expected daily milk to day 305 from her test days (her herd curve plus her own '
                           'deviation), one point every `every` days, to compare with what she is giving.' + REPORT)
     def expected_curve(tests: list[MilkTest], parity: int, fresh: str, breed: str = 'H', every: int = 7,
-                       herd_milk: HerdAverage = 0, units: str = 'lb') -> dict:
+                       herd_milk: HerdAverage = 0, units: str = 'lb', match_usda: MatchUsda = False) -> dict:
         try:
             lac = _lactation(tests, parity, fresh, breed, None, 0)
-            res, _ = run(lac, (herd_milk, 0, 0, 0), units, 0)
+            res, _ = run(lac, (herd_milk, 0, 0, 0), units, 0, match_usda)
         except (InputProblem, ValueError) as e:
             raise ToolError(str(e)) from e
         return {'units': units, 'points': curve(res, every=max(1, min(int(every), 30)))}
@@ -118,12 +124,13 @@ def build_server(hosted: bool = False) -> MCPServer:
                 'DairyComp columns such as ID, LACT, FDAT, DIM or TDAT, MILK, PCTF, PCTP, SCS; AGE in months adds '
                 'mature equivalent). Returns a summary by parity and the least persistent cows')
 
-    def herd(lacs: list[Lactation], skipped: int, herd_avg, units: str, state: int) -> tuple[list[dict], dict]:
+    def herd(lacs: list[Lactation], skipped: int, herd_avg, units: str, state: int,
+             match_usda: bool) -> tuple[list[dict], dict]:
         rows, problems = [], []
         for lac in lacs:
             try:
-                res, me_known = run(lac, herd_avg, units, state)
-                rows.append(summary(lac, res, me_known, units))
+                res, me_known = run(lac, herd_avg, units, state, match_usda, average=True)
+                rows.append(summary(lac, res, me_known, units, match_usda))
             except (InputProblem, ValueError) as e:
                 problems.append(f'{lac.cow}: {e}')
         if not rows:
@@ -131,6 +138,13 @@ def build_server(hosted: bool = False) -> MCPServer:
         out = {'lactations': len(rows), 'rows_skipped': skipped, 'units': units, **herd_summary(rows)}
         if not state and any(lac.age_months is not None for lac in lacs):
             out['note'] = 'Ages were given but no state: mature equivalent needs the state too.'
+        dense = sum(len(lac.tests) > MAXTD for lac in lacs)
+        if dense and match_usda:
+            out['test_days_note'] = (f"{dense} lactations have more than {MAXTD} test days; only the first {MAXTD} "
+                                     "were used, as USDA's program does (match_usda).")
+        elif dense:
+            out['test_days_note'] = (f'{dense} lactations have more than {MAXTD} test days; their daily milk weights '
+                                     'were averaged into segments (the same milk record, and every day counts).')
         if problems:
             out['not_computed'] = problems[:10]
         return rows, out
@@ -139,14 +153,15 @@ def build_server(hosted: bool = False) -> MCPServer:
         @mcp.tool(title='A herd\'s lactation records', annotations=ToolAnnotations(title='A herd\'s lactation records', **READ_ONLY),
                   description=herd_doc + '; with the full table when the herd is small.' + REPORT)
         def herd_lactations(csv_text: str, state: str = '', herd_milk: HerdAverage = 0, herd_fat: HerdAverage = 0,
-                            herd_protein: HerdAverage = 0, herd_scs: HerdAverage = 0, units: str = 'lb') -> dict:
+                            herd_protein: HerdAverage = 0, herd_scs: HerdAverage = 0, units: str = 'lb',
+                            match_usda: MatchUsda = False) -> dict:
             try:
                 lacs, skipped = read_herd(csv_text)
                 if len(lacs) > HOSTED_MAX_LACTATIONS:
                     raise InputProblem(f'{len(lacs):,} lactations is more than the hosted limit of '
                                        f'{HOSTED_MAX_LACTATIONS:,}. Install it locally: uvx bestpred-mcp')
                 rows, out = herd(lacs, skipped, (herd_milk, herd_fat, herd_protein, herd_scs), units,
-                                 state_code(state))
+                                 state_code(state), match_usda)
             except (InputProblem, ValueError) as e:
                 raise ToolError(str(e)) from e
             if len(rows) <= HOSTED_TABLE_ROWS:
@@ -160,7 +175,7 @@ def build_server(hosted: bool = False) -> MCPServer:
                               + ' Give `path` to a CSV on this computer, or `csv_text`.' + REPORT)
         def herd_lactations(path: str = '', csv_text: str = '', out_path: str = '', state: str = '',
                             herd_milk: HerdAverage = 0, herd_fat: HerdAverage = 0, herd_protein: HerdAverage = 0,
-                            herd_scs: HerdAverage = 0, units: str = 'lb') -> dict:
+                            herd_scs: HerdAverage = 0, units: str = 'lb', match_usda: MatchUsda = False) -> dict:
             try:
                 if path:
                     src = Path(path).expanduser()
@@ -173,7 +188,7 @@ def build_server(hosted: bool = False) -> MCPServer:
                     raise InputProblem('Give `path` to a test-day CSV, or `csv_text`.')
                 lacs, skipped = read_herd(text)
                 rows, out = herd(lacs, skipped, (herd_milk, herd_fat, herd_protein, herd_scs), units,
-                                 state_code(state))
+                                 state_code(state), match_usda)
                 dest = _new_file(Path(out_path).expanduser() if out_path else (
                     src.with_name(src.stem + '-bestpred.csv') if src else Path.cwd() / 'bestpred-lactations.csv'))
                 dest.write_text(rows_to_csv(rows), encoding='utf-8')

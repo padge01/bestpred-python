@@ -52,7 +52,9 @@ Then ask your agent, for example: "Work out 305-day milk for every cow in `tests
 | `expected_curve` | A cow's expected daily milk to day 305 from her test days, to compare with what she is giving. |
 | `mature_equivalent_factors` | USDA's age factors for a breed, age at calving, calving month, parity, state and previous days open. |
 
-Pounds by default; pass `units: "kg"` for kilograms. With no herd average given, the breed average is used.
+Pounds by default; pass `units: "kg"` for kilograms. With no herd average given, the breed average is used. Every test
+day is used, so daily milk weights all count; `match_usda: true` keeps only a lactation's first 50, as USDA's own
+program does.
 
 ## What stays on your computer
 

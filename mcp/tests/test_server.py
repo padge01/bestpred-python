@@ -143,3 +143,32 @@ async def test_every_tool_has_an_annotation_title():
         async with Client(build_server(hosted=hosted)) as c:
             for tool in (await c.list_tools()).tools:
                 assert tool.annotations.title == tool.title, tool.name
+
+
+def daily(cow: str = '') -> tuple[list[dict], float]:
+    """A complete lactation of daily milk weights, and its total."""
+    tests = [{'dim': d, 'milk': round(55 * d ** 0.20 * 2.718281828 ** (-0.0035 * d), 1)} for d in range(1, 306)]
+    return tests, sum(t['milk'] for t in tests)
+
+
+async def test_daily_weights_all_count_unless_asked_to_match_usda():
+    tests, total = daily()
+    call = {'tests': tests, 'parity': 2, 'fresh': '2026-03-01'}
+    async with Client(build_server()) as c:
+        got = data(await c.call_tool('lactation', call))
+        usda = data(await c.call_tool('lactation', {**call, 'match_usda': True}))
+    assert got['milk_305'] == round(total) and got['tests'] == 305 and 'tests_not_used' not in got
+    assert usda['tests'] == 50 and usda['tests_not_used'] == 255
+    assert abs(usda['milk_305'] - total) > 100
+
+
+async def test_a_herd_of_daily_weights_is_averaged_into_segments():
+    tests, total = daily()
+    csv_text = 'ID,LACT,FDAT,DIM,MILK\n' + ''.join(f"7,2,03/01/26,{t['dim']},{t['milk']}\n" for t in tests)
+    async with Client(build_server(hosted=True)) as c:
+        got = data(await c.call_tool('herd_lactations', {'csv_text': csv_text}))
+        usda = data(await c.call_tool('herd_lactations', {'csv_text': csv_text, 'match_usda': True}))
+    assert 'averaged into segments' in got['test_days_note'] and 'milk_305' in got['table_csv']
+    row = dict(zip(*[line.split(',') for line in got['table_csv'].splitlines()]))
+    assert int(row['milk_305']) == round(total) and int(row['tests']) == 305
+    assert 'only the first 50' in usda['test_days_note'] and ',255' in usda['table_csv']

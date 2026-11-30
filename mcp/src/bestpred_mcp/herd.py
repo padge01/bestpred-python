@@ -6,10 +6,12 @@ from __future__ import annotations
 import csv
 import io
 import statistics
+import warnings
 from dataclasses import dataclass
 from datetime import date, datetime
 
-from bestpred import Settings, TestDay, age_factors, bestpred
+from bestpred import Settings, TestDay, age_factors, bestpred, segments
+from bestpred.core import MAXTD
 
 # USDA's 2-digit state codes (BESTPRED's ClimateRegions file), by postal code.
 STATES = {
@@ -72,16 +74,20 @@ class Lactation:
     prev_days_open: int = 0
 
 
-def settings(units: str) -> Settings:
+def settings(units: str, match_usda: bool = False) -> Settings:
     u = units.strip().lower()
     if u not in ('lb', 'kg'):
         raise InputProblem("Units must be 'lb' or 'kg'.")
     p = 'P' if u == 'lb' else 'K'
-    return Settings(units_in=p, units_out=p)
+    return Settings(units_in=p, units_out=p, maxtd=MAXTD if match_usda else None)
 
 
-def run(lac: Lactation, herd_avg: tuple[float, float, float, float], units: str, state: int):
-    """bestpred() for one lactation, with USDA's mature-equivalent factors when the cow's age and state are known."""
+def run(lac: Lactation, herd_avg: tuple[float, float, float, float], units: str, state: int,
+        match_usda: bool = False, average: bool = False):
+    """bestpred() for one lactation, with USDA's mature-equivalent factors when the cow's age and state are known.
+
+    Every test day is used. `match_usda` keeps only the first 50, as USDA's program does. `average` (for a herd, where
+    time matters) first averages daily weights into segments when there are more than 50: the same milk record."""
     if not lac.tests:
         raise InputProblem(f'Cow {lac.cow} has no usable test days (each needs days in milk above 0 and milk above 0).')
     if lac.parity < 1:
@@ -93,12 +99,15 @@ def run(lac: Lactation, herd_avg: tuple[float, float, float, float], units: str,
                              int(lac.prev_days_open))
     else:
         agefac = (1.0, 1.0, 1.0, 1.0)
-    res = bestpred(lac.tests, herdavg=herd_avg, agefac=agefac, cowid=lac.breed, fresh=lac.fresh.strftime('%Y%m%d'),
-                   parity=lac.parity, herdstate=f'{state:02d}', settings=settings(units))
+    tests = segments(lac.tests) if average and not match_usda else lac.tests
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', UserWarning)  # test days past the limit: summary() reports them
+        res = bestpred(tests, herdavg=herd_avg, agefac=agefac, cowid=lac.breed, fresh=lac.fresh.strftime('%Y%m%d'),
+                       parity=lac.parity, herdstate=f'{state:02d}', settings=settings(units, match_usda))
     return res, me_known
 
 
-def summary(lac: Lactation, res, me_known: bool, units: str) -> dict:
+def summary(lac: Lactation, res, me_known: bool, units: str, match_usda: bool = False) -> dict:
     """The figures an agent should report, rounded as a DHI sheet shows them."""
     act, me = res.yields('actual'), res.yields('me')
     out = {
@@ -114,6 +123,8 @@ def summary(lac: Lactation, res, me_known: bool, units: str) -> dict:
     if me_known:
         out.update({'milk_305_me': round(me['milk']['305']), 'fat_305_me': round(me['fat']['305']),
                     'protein_305_me': round(me['protein']['305'])})
+    if match_usda and len(lac.tests) > MAXTD:
+        out['tests_not_used'] = len(lac.tests) - MAXTD
     return out
 
 

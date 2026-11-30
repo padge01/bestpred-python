@@ -27,6 +27,8 @@ loosely, so a DHI or DairyComp export usually works as it is: `ID`, `LACT`, `FDA
 - Give the herd's 305-day mature-equivalent averages (`herd_milk`, `herd_fat`, `herd_protein`) when they are known;
   without them the breed average is used.
 - Pounds unless the farm works in kilograms (`units: "kg"`).
+- Every test day is used, so daily milk weights (robots, parlor meters) all count. USDA's own program reads only a
+  lactation's first 50 test days; set `match_usda: true` only when the numbers must match an official record.
 
 ## Reading the results
 

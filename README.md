@@ -162,7 +162,8 @@ Worth knowing:
 - Duplicate test days are dropped (the first is kept); overlapping LER segments are shortened.
 - USDA's program reads at most 50 test days from a lactation and ignores the rest. That limit is not kept by default
   (a year of daily weights would be predicted from its first 50 days); `Settings(maxtd=50)` and the tools'
-  `match_usda` bring it back. The Format 4 reader takes a record's first 50 segments, as USDA's does, so those
+  `match_usda` bring it back, with the record's length (to-date yield) taken from the last of those 50, as USDA's
+  program does. The Format 4 reader takes a record's first 50 segments, as USDA's does, so those
   records run as before.
 - USDA's command-line program replaces a record's length with its last test day (`--keep-length` turns that off
   here), and its parameter reader quietly resets the calving-season curves (C, T, D, U) to linear. Programs that call

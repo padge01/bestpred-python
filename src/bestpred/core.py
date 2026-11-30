@@ -356,12 +356,14 @@ def bestpred(test_days: list, herdavg, agefac, cowid: str = 'H', fresh: str = '2
     `herdavg` is the herd's 305-d mature-equivalent milk, fat and protein (input units) and mean SCS; zero or less
     means unknown (the breed mean is used). `agefac` multiplies actual yields to mature equivalent (1.0 for none).
     `cowid` only matters for its first letter, the breed (A B G H J M). `fresh` is YYYYMMDD; `length` is days from
-    calving to the last test or to the end of the record (default: the last test day)."""
+    calving to the last test or to the end of the record (default: the last test day used, so with `maxtd` the last
+    of the first `maxtd`, as USDA's program sets it from the test days it read)."""
     s = settings or Settings()
     maxlen, laclen = s.maxlen, s.laclen
     test_days = list(test_days)
     if length is None:
-        length = max((t.dim for t in test_days), default=0)
+        used = test_days if s.maxtd is None else test_days[:s.maxtd]
+        length = max((t.dim for t in used), default=0)
     length = min(length, maxlen)
     agefac = np.array(agefac, dtype=np.float64)
     yearfr = int(fresh[:4]) if fresh[:4].strip().isdigit() else 0

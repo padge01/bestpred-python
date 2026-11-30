@@ -77,4 +77,8 @@ def test_lactations(name, tests, mtrait):
         args = dict(herdavg=herdavg, agefac=(1.05, 1.04, 1.03, 1.0), cowid='J' if parity == 1 else 'H',
                     fresh='20240315', parity=parity, length=length, herdstate='35',
                     settings=Settings(mtrait=mtrait, maxtd=MAXTD))  # the reference keeps USDA's limit
-        assert_same(bestpred(tests, **args), reference_bestpred(tests, **args), f'{name}, parity {parity}')
+        # The reference takes its default length from every test day; the package, like USDA's program, from the
+        # first MAXTD it reads.
+        ref_length = length if length is not None else max((t.dim for t in tests[:MAXTD]), default=0)
+        assert_same(bestpred(tests, **args), reference_bestpred(tests, **{**args, 'length': ref_length}),
+                    f'{name}, parity {parity}')

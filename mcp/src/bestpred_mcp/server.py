@@ -6,6 +6,7 @@ it computes only on what it is sent, keeps nothing and reads no files.
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Annotated
@@ -35,6 +36,7 @@ WRITES_NEW_FILE = dict(readOnlyHint=False, destructiveHint=False, idempotentHint
 HOSTED_MAX_LACTATIONS = 5000
 HOSTED_SECONDS = 40  # of the 60 a hosted call may take: daily weights for a large herd are slow
 HOSTED_TABLE_ROWS = 300
+HOSTED_HERDS_AT_ONCE = 2  # on one CPU more only share it, and each big herd holds memory while it runs
 SAME_DAY = ('Test days on a day already tested, or past day 365, are not used, as in USDA\'s program. If milkings were '
             'weighed separately, add them into one test day per day.')
 
@@ -170,12 +172,17 @@ def build_server(hosted: bool = False) -> MCPServer:
         return rows, out
 
     if hosted:
+        herd_slots = threading.BoundedSemaphore(HOSTED_HERDS_AT_ONCE)
+
         @mcp.tool(title='A herd\'s lactation records', annotations=ToolAnnotations(title='A herd\'s lactation records', **READ_ONLY),
                   description=herd_doc + '; with the full table when the herd is small.' + REPORT)
         def herd_lactations(csv_text: str, state: str = '', herd_milk: HerdAverage = 0, herd_fat: HerdAverage = 0,
                             herd_protein: HerdAverage = 0, herd_scs: HerdAverage = 0, units: str = 'lb',
                             match_usda: MatchUsda = False) -> dict:
             stop = time.monotonic() + HOSTED_SECONDS  # from the start of the call: reading a big CSV takes time too
+            if not herd_slots.acquire(timeout=HOSTED_SECONDS):
+                raise ToolError('The hosted service is busy with other herds. Try again in a minute, or install it '
+                                'locally: uvx bestpred-mcp')
             try:
                 lacs, skipped = read_herd(csv_text)
                 if len(lacs) > HOSTED_MAX_LACTATIONS:
@@ -185,6 +192,8 @@ def build_server(hosted: bool = False) -> MCPServer:
                                  state_code(state), match_usda, stop)
             except (InputProblem, ValueError) as e:
                 raise ToolError(str(e)) from e
+            finally:
+                herd_slots.release()
             if len(rows) <= HOSTED_TABLE_ROWS:
                 out['table_csv'] = rows_to_csv(rows)
             else:

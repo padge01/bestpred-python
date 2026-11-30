@@ -6,6 +6,7 @@ it computes only on what it is sent, keeps nothing and reads no files.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Annotated
 
@@ -16,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .herd import (InputProblem, Lactation, breed_letter, curve, herd_summary, parse_date, read_herd, rows_to_csv, run,
-                   state_code, summary)
+                   state_code, summary, tests_used)
 from bestpred import TestDay, age_factors
 from bestpred.core import MAXTD
 
@@ -32,6 +33,7 @@ READ_ONLY = dict(readOnlyHint=True, destructiveHint=False, idempotentHint=True, 
 # Local herd_lactations writes its table to a new file and never overwrites one.
 WRITES_NEW_FILE = dict(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 HOSTED_MAX_LACTATIONS = 5000
+HOSTED_SECONDS = 40  # of the 60 a hosted call may take: daily weights for a large herd are slow
 HOSTED_TABLE_ROWS = 300
 
 
@@ -48,8 +50,8 @@ class MilkTest(BaseModel):
 HerdAverage = Annotated[float, Field(description="The herd's 305-day mature-equivalent average; 0 if unknown (the "
                                                  'breed average is used)')]
 MatchUsda = Annotated[bool, Field(description=f"True to use only a lactation's first {MAXTD} test days, as USDA's own "
-                                              'program does: for comparing with official records. By default every '
-                                              'test day is used, so daily milk weights all count.')]
+                                              'program does. By default there is no limit, so daily milk weights '
+                                              'all count.')]
 
 
 def _lactation(tests: list[MilkTest], parity: int, fresh: str, breed: str, age_months: int | None,
@@ -104,7 +106,10 @@ def build_server(hosted: bool = False) -> MCPServer:
             res, _ = run(lac, (herd_milk, 0, 0, 0), units, 0, match_usda)
         except (InputProblem, ValueError) as e:
             raise ToolError(str(e)) from e
-        return {'units': units, 'points': curve(res, every=max(1, min(int(every), 30)))}
+        out = {'units': units, 'points': curve(res, every=max(1, min(int(every), 30)))}
+        if len(tests_used(lac, match_usda)) < len(lac.tests):
+            out['tests_not_used'] = len(lac.tests) - MAXTD
+        return out
 
     @mcp.tool(title='Mature-equivalent factors', annotations=ToolAnnotations(title='Mature-equivalent factors', **READ_ONLY),
               description="USDA's factors that turn a cow's actual 305-day milk, fat and protein into mature "
@@ -126,25 +131,30 @@ def build_server(hosted: bool = False) -> MCPServer:
 
     def herd(lacs: list[Lactation], skipped: int, herd_avg, units: str, state: int,
              match_usda: bool) -> tuple[list[dict], dict]:
-        rows, problems = [], []
+        rows, problems, out_of_time = [], [], 0
+        stop = time.monotonic() + HOSTED_SECONDS if hosted else None
         for lac in lacs:
+            if stop is not None and time.monotonic() > stop:
+                out_of_time += 1
+                continue
             try:
-                res, me_known = run(lac, herd_avg, units, state, match_usda, average=True)
+                res, me_known = run(lac, herd_avg, units, state, match_usda)
                 rows.append(summary(lac, res, me_known, units, match_usda))
             except (InputProblem, ValueError) as e:
                 problems.append(f'{lac.cow}: {e}')
+        late = (f'{out_of_time} lactations were not computed: the hosted service ran out of time. Send fewer at '
+                'once, or install it locally: uvx bestpred-mcp')
         if not rows:
-            raise ToolError('No lactation could be computed. ' + ' '.join(problems[:3]))
+            raise ToolError(late if out_of_time else 'No lactation could be computed. ' + ' '.join(problems[:3]))
         out = {'lactations': len(rows), 'rows_skipped': skipped, 'units': units, **herd_summary(rows)}
         if not state and any(lac.age_months is not None for lac in lacs):
             out['note'] = 'Ages were given but no state: mature equivalent needs the state too.'
-        dense = sum(len(lac.tests) > MAXTD for lac in lacs)
-        if dense and match_usda:
-            out['test_days_note'] = (f"{dense} lactations have more than {MAXTD} test days; only the first {MAXTD} "
-                                     "were used, as USDA's program does (match_usda).")
-        elif dense:
-            out['test_days_note'] = (f'{dense} lactations have more than {MAXTD} test days; their daily milk weights '
-                                     'were averaged into segments (the same milk record, and every day counts).')
+        cut = sum('tests_not_used' in r for r in rows)
+        if cut:
+            out['test_days_note'] = (f"{cut} lactations have more than {MAXTD} test days; only the first {MAXTD} were "
+                                     "used, as USDA's program does (match_usda).")
+        if out_of_time:
+            out['out_of_time'] = late
         if problems:
             out['not_computed'] = problems[:10]
         return rows, out

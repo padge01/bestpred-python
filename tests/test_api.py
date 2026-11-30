@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from bestpred import Settings, TestDay, bestpred, pday, segments
+from bestpred import Settings, TestDay, bestpred, pday
 from bestpred.format4 import ffmt, fnum
 
 
@@ -67,23 +67,15 @@ def test_maxtd_keeps_the_first_test_days_as_usda_does_and_says_so():
     assert abs(limited - sum(t.milk for t in tests)) > 100  # days 51 to 305 are predicted, not read
 
 
-def test_segments_average_daily_weights_and_keep_the_milk_record():
+def test_what_usda_drops_is_still_dropped():
+    """Days past 365 and a second test on a day are not used, as in the original; nor is the sum exact when a test
+    day is owner-sampler or not every milking was weighed, because those weights carry error."""
     tests = daily_tests()
-    segs = segments(tests)
-    assert len(segs) <= 50 and sum(t.mrd for t in segs) == 305
-    assert sum(t.milk * t.mrd for t in segs) == pytest.approx(sum(t.milk for t in tests))
-    assert sum(1 for t in segs if t.fat > 0) == 10  # each monthly component test kept
-    assert milk305(segs) == pytest.approx(milk305(tests), rel=1e-6)
-
-
-def test_segments_leave_monthly_tests_and_lone_days_alone():
-    monthly = monthly_tests()
-    assert segments(monthly) == monthly
-    scattered = [TestDay(dim=3 * k + 1, milk=70.) for k in range(80)]  # no two days follow one another
-    assert segments(scattered) == scattered
-    mixed = segments([TestDay(dim=k, milk=70., super=2 if k > 100 else 1) for k in range(1, 201)], max_tests=20)
-    assert len(mixed) == 20 and all(t.mrd == 10 for t in mixed)  # no segment runs across the change of code
-    assert {t.super for t in mixed if t.dim <= 100} == {1} and {t.super for t in mixed if t.dim > 100} == {2}
+    total = sum(t.milk for t in tests)
+    extra = tests + [TestDay(dim=150, milk=0.5), TestDay(dim=366, milk=500.), TestDay(dim=400, milk=500.)]
+    assert milk305(extra) == pytest.approx(total, rel=1e-6)
+    owner_sampler = [TestDay(dim=t.dim, milk=t.milk, super=2) for t in tests]
+    assert abs(milk305(owner_sampler) - total) > 50
 
 
 def test_settings_are_checked():

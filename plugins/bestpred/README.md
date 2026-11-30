@@ -16,7 +16,7 @@ Claude runs the method USDA uses for official lactation records instead of estim
 - In Claude, it connects to the hosted BESTPRED service at `https://bestpred.dairydatascience.com/mcp`: no install,
   and it works in Claude Code, Cowork and the Claude apps. The test days Claude sends with a call go there, are used only
   to compute that answer, and are not stored or logged (privacy policy: https://bestpred.dairydatascience.com/privacy).
-- In Codex, it runs the server on your own computer instead (`uvx bestpred-mcp==0.2.1`, which needs
+- In Codex, it runs the server on your own computer instead (`uvx bestpred-mcp==0.3.0`, which needs
   [uv](https://docs.astral.sh/uv/)); your files stay there.
 - To keep everything on your own computer in Claude too, skip the plugin and add the server yourself:
   `claude mcp add bestpred -- uvx bestpred-mcp`.

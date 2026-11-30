@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "bestpred",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "USDA's best prediction of dairy lactation yields (BESTPRED): 305-day and mature-equivalent milk, fat and protein, reliability and persistency from a cow's or a herd's test days.",
   "author": {
     "name": "Pádraig Lucey",

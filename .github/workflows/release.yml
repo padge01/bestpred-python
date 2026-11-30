@@ -36,6 +36,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/bestpred/
+          skip-existing: true  # a re-run (say for the MCP Registry) does not fail on files already there
 
   publish-bestpred-mcp:
     needs: publish-bestpred
@@ -51,6 +52,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/bestpred-mcp/
+          skip-existing: true  # a re-run (say for the MCP Registry) does not fail on files already there
 
   # The official MCP Registry entry (server.json), after bestpred-mcp is on PyPI: the registry checks the package's
   # "mcp-name" line. GitHub OIDC proves the io.github.padge01 namespace, so no token is stored.

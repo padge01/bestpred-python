@@ -77,6 +77,11 @@ breeds, parities 1 to 9, herd means present and absent.
   month, parity, previous days open and age base.
 - **USDA's example record** gives the same results line as their program, character for character.
 
+The port that was checked this way follows the Fortran line by line, and is kept as it was in
+[reference/](reference/) to read beside USDA's source. The package runs the same calculation reorganized and
+vectorized (a lactation of monthly tests takes about a millisecond), and `tests/test_against_reference.py` holds the
+two to the same answers on random lactations: they differ only in rounding, by about 1e-10.
+
 `tests/` holds fixtures from that reference build, so `pytest` runs without a Fortran compiler. To rebuild the
 reference and run the full comparison yourself (needs gcc and gfortran):
 

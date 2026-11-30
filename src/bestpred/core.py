@@ -1,20 +1,26 @@
-"""Best prediction of lactation yields and persistency: a line-by-line port of subroutine bestpred() in bestpred.f90.
+"""Best prediction of lactation yields and persistency: USDA's subroutine bestpred() in bestpred.f90.
 
-The structure, names and order of operations follow the Fortran so the two can be read side by side; quirks of the
-original that change results are kept (and noted), because the aim is the same numbers USDA's program gives. The one
-departure is speed: the test-day (co)variances come from curves.py as whole matrices, not from a call for each pair.
+The steps are BESTPRED's: clean the test days, scale the standard curve to the herd, then predict each trait's lactation
+yield, persistency and daily curve from how far the test days sit from that curve. Quirks of the original that change
+results are kept and marked `sic`, because the aim is the same numbers USDA's program gives.
+
+reference/ holds the line-by-line port of the Fortran that this was written from, and tests/test_against_reference.py
+holds the two to the same answers.
 """
 
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from .curves import Obs, ObsDays, covary, parity_tables, vary_matrix, vary_true_days
+from .curves import Obs, ObsDays, ParityTables, covary, parity_tables, vary_matrix, vary_true_days
 from .tables import BRDSD, BRDYLD, BREEDS, F32, LB, NEW3X, OLD3X, RMONTH, X305
 
 LAST = 2  # parity groups: first, second and later
-MAXTD = 50  # test days used per lactation (so at most 4 x MAXTD observations: BESTPRED's maxy)
+MAXTD = 50  # test days used per lactation
 TRAITS = ('milk', 'fat', 'protein', 'scs')
+# The traits predicted together, by Settings.mtrait: a trait on its own is BESTPRED's single-trait estimate.
+TRAIT_GROUPS = {1: ((0,), (1,), (2,), (3,)), 3: ((0, 1, 2), (3,)), 4: ((0, 1, 2, 3),)}
+MISSING = -999.0  # a day with no value in the daily curves
 
 
 @dataclass
@@ -110,7 +116,165 @@ def date_to_season(fresh: str) -> int:
     return 1
 
 
-def ymean(tab, trait: int, dim: int, mrd: int, hratio: np.ndarray) -> float:
+def mirrored(lower: np.ndarray) -> np.ndarray:
+    """The symmetric matrix BESTPRED builds: the lower triangle as computed, the upper its mirror image."""
+    return np.tril(lower) + np.tril(lower, -1).T
+
+
+# ...................................................................................................... the test days
+
+@dataclass
+class TestDays:
+    """A lactation's test days as arrays, one entry a test day (BESTPRED's dim, super, Xmilk, weigh, sample, MRD)."""
+
+    __test__ = False  # not a pytest class, despite the name
+
+    dim: np.ndarray
+    super: np.ndarray
+    xmilk: np.ndarray  # times milked
+    weigh: np.ndarray  # times weighed
+    sample: np.ndarray  # times sampled
+    mrd: np.ndarray  # days averaged into the test (LER)
+    yld: np.ndarray  # (4, n): milk kg, then fat %, protein % and SCS; fat and protein are kg once cleaned
+    usable: np.ndarray  # the test day owns its day in milk (in range, and no earlier test day has it)
+    recorded: np.ndarray  # (4, n): the trait was measured that day
+
+    @classmethod
+    def read(cls, test_days: list, s: Settings) -> 'TestDays':
+        """The first MAXTD test days, in kilograms, cleaned as BESTPRED cleans them."""
+        td = test_days[:MAXTD]
+        n = len(td)
+        column = lambda name: np.array([getattr(t, name) for t in td], dtype=int)  # noqa: E731
+        yld = np.array([(t.milk, t.fat, t.protein, t.scs) for t in td], dtype=np.float64).reshape(n, 4).T.copy()
+        if s.units_in == 'P':
+            yld[0] = yld[0] / np.float64(LB)
+        dim, xmilk = column('dim'), column('times_milked')
+        usable, mrd = claim_days(dim, column('mrd'), s.maxlen)
+
+        # No more samples than milkings; an LER segment is weighed at every milking.
+        sample = np.minimum(column('times_sampled'), xmilk)
+        weigh = np.where(mrd > 1, xmilk, column('times_weighed'))
+        # Not weighed: nothing that day counts. Not sampled: no components, but an SCS still counts as one sample.
+        yld[:, weigh < 1] = 0.
+        yld[1:3, sample < 1] = 0.
+        sample = np.where((sample < 1) & (yld[3] > 0.), 1, sample)
+        recorded = yld > 0.
+        # Fat and protein from percent to yield. sic: the milk is not checked, so a day with a component percent but
+        # no milk still gives a (zero) component yield.
+        yld[1:3] = np.where(recorded[1:3], yld[0] * yld[1:3] / 100., yld[1:3])
+        return cls(dim=dim, super=column('super'), xmilk=xmilk, weigh=weigh, sample=sample, mrd=mrd, yld=yld,
+                   usable=usable, recorded=recorded)
+
+    def observations(self, traits: tuple) -> tuple[list[Obs], list[int]]:
+        """Every usable record of `traits`, by test day and then trait, and the test day each one comes from."""
+        found = [(i, j) for i in np.flatnonzero(self.usable) for j in traits if self.recorded[j, i]]
+        obs = [Obs(int(self.dim[i]), j, int(self.super[i]), int(self.xmilk[i]),
+                   int(self.weigh[i] if j == 0 else self.sample[i]), int(self.mrd[i])) for i, j in found]
+        return obs, [i for i, _ in found]
+
+
+def claim_days(dim: np.ndarray, mrd: np.ndarray, maxlen: int) -> tuple[np.ndarray, np.ndarray]:
+    """Drop duplicate test days and overlapping LER segments: each day in milk goes to the first test that covers it.
+
+    Returns which test days are usable (each owns its own day) and `mrd` with every segment cut back to the days it
+    owns: it cannot start before day 1, and it stops at a day an earlier test already has."""
+    owner = np.zeros(maxlen + 2, dtype=int)  # day -> 1 + the test day that owns it
+    mrd = mrd.copy()
+    usable = np.zeros(len(dim), dtype=bool)
+    for i, day in enumerate(dim):
+        if not 1 <= day <= maxlen:
+            continue
+        mrd[i] = min(mrd[i], day)
+        for k in range(mrd[i]):
+            if owner[day - k]:
+                mrd[i] = k
+                break
+            owner[day - k] = i + 1
+        usable[i] = owner[day] == i + 1
+    return usable, mrd
+
+
+def adjust3x(dim, xmilk, length: int, yearfr: int, parity: int, meanyld: np.ndarray, use3X: int, maxlen: int):
+    """Factors that take milking three times a day out of each test day (test3x, (4, n)), the 305-d record (fact3x)
+    and the part record (part3x): a record is the standard curve with each stretch between tests at its own factor."""
+    lacn3 = min(parity, 3)  # sic: an unknown parity (0 or less) is meant to become 3, but the original tests `lacn`
+    if use3X == 1:
+        extra = OLD3X[:, lacn3 - 1]
+    elif use3X == 2:
+        extra = NEW3X[:, lacn3 - 1]
+    elif use3X == 3:  # phased in over fresh years 1996 to 1999
+        old_share = F32(1999 - max(min(yearfr, 1999), 1996)) / F32(1999 - 1996)
+        extra = old_share * OLD3X[:, lacn3 - 1] + (F32(1.) - old_share) * NEW3X[:, lacn3 - 1]
+    else:
+        extra = np.zeros(4, dtype=np.float32)
+    adj3x = (F32(1.) / (F32(1.) + extra)).astype(np.float64)
+    ones = np.ones(4)
+    test3x = np.where(np.asarray(xmilk)[None, :] > 2, adj3x[:, None], 1.)
+
+    # sic: the test days within maxlen are sorted in place among the slots of all of them, so one past maxlen ahead
+    # of the rest leaves a zero in front, and the record then goes unadjusted.
+    within = [int(d) <= maxlen for d in dim]
+    days = sorted([int(d) if ok else 0 for d, ok in zip(dim, within)][:sum(within)])
+    if not days or days[0] <= 0:
+        return test3x, ones, ones
+    milkings = {int(d): int(x) for d, x, ok in zip(dim, xmilk, within) if ok}  # the last test on a day counts
+
+    lac3x, yld3x = np.zeros(4), np.zeros(4)  # the 305-d and part records as milked
+    end1 = end2 = 0
+    for i, day in enumerate(days):
+        begin1, begin2 = end1, end2
+        end1, end2 = min(day, 305), min(day, length)
+        a3x = adj3x if milkings[day] > 2 else ones
+        if i > 0:
+            lac3x -= meanyld[:, begin1] / a3x
+            yld3x -= meanyld[:, begin2] / a3x
+        lac3x += meanyld[:, end1] / a3x
+        yld3x += meanyld[:, end2] / a3x
+    if end1 < 305:
+        lac3x += (meanyld[:, 305] - meanyld[:, end1]) / a3x
+    if end1 < length:  # sic: end1, not end2
+        yld3x += (meanyld[:, length] - meanyld[:, end2]) / a3x
+    with np.errstate(divide='ignore', invalid='ignore'):
+        fact3x = np.where(lac3x == 0., 1., meanyld[:, 305] / lac3x)
+        part3x = np.where(yld3x == 0., 1., meanyld[:, length] / yld3x)
+    return test3x, fact3x, part3x
+
+
+# .................................................................................................. the herd's curve
+
+@dataclass
+class Herd:
+    """The standard curve scaled to the herd: what a cow of the herd is expected to give (mature equivalent, kg)."""
+
+    avg: np.ndarray  # (4,) the herd average, the breed mean where it was not given
+    yields: np.ndarray  # (3, 4) expected yield to 305 days, 365 days and laclen
+    ratio: np.ndarray  # (4,) herd over standard curve (hratio)
+    curve: np.ndarray  # (4, maxlen+1) expected daily yield, slot 0 MISSING
+    varfac: np.ndarray  # (4,) breed SD over the standard curve's, which scales every (co)variance
+
+    @classmethod
+    def scale(cls, herdavg: np.ndarray, tab: ParityTables, brd: int, lacn: int, yearfr: int, fact3x: np.ndarray,
+              laclen: int, pounds_in: bool) -> 'Herd':
+        brdyld, brdsd = BRDYLD[brd - 1], BRDSD[brd - 1]
+        if pounds_in:
+            herdavg = np.concatenate([herdavg[:3] / np.float64(LB), herdavg[3:]])
+            brdyld = np.concatenate([brdyld[:3] / LB, brdyld[3:]])
+            brdsd = np.concatenate([brdsd[:3] / LB, brdsd[3:]])
+        avg = np.where(herdavg <= 0., brdyld[:, lacn - 1], herdavg)  # sic: the year group is taken by parity group
+        herd305 = avg * X305 * fact3x
+        herd305 = np.where(herd305 <= 0., brdyld[:, 0 if yearfr < 2000 else 1] * X305, herd305)
+        ratio = herd305 / tab.meanyld[:, 305]
+        daily = tab.dyield[:, 1:].astype(np.float64) * ratio[:, None]
+        to305 = daily[:, :305].sum(axis=1)
+        yields = np.array([herd305, herd305 * (daily[:, :365].sum(axis=1) / to305),
+                           herd305 * (daily[:, :laclen].sum(axis=1) / to305)])
+        curve = np.full((4, daily.shape[1] + 1), MISSING)
+        curve[:, 1:] = daily
+        varfac = (brdsd * F32(305.)).astype(np.float64) / np.sqrt(tab.stdvar)
+        return cls(avg=avg, yields=yields, ratio=ratio, curve=curve, varfac=varfac)
+
+
+def ymean(tab: ParityTables, trait: int, dim: int, mrd: int, hratio: np.ndarray) -> float:
     """Expected yield on a test day from the standard curve, scaled to the herd (function ymean)."""
     if trait > 0:
         begin = end = dim - (mrd - 1) // 2
@@ -120,75 +284,62 @@ def ymean(tab, trait: int, dim: int, mrd: int, hratio: np.ndarray) -> float:
     return total / (end - begin + 1) * hratio[trait]
 
 
-def mirrored(lower: np.ndarray) -> np.ndarray:
-    """The symmetric matrix BESTPRED builds: the lower triangle as computed, the upper its mirror image."""
-    return np.tril(lower) + np.tril(lower, -1).T
+# ................................................................................................... best prediction
+
+@dataclass
+class Prediction:
+    """Best prediction of a group of traits from its observations; one entry a trait, as mature-equivalent deviations
+    from the herd's curve."""
+
+    yields: np.ndarray  # (3, k) lactation yield to 305 days, 365 days and laclen
+    to_date: np.ndarray  # (k,) yield to the last test day or the end of the record
+    var305: np.ndarray  # (k,) variance of the 305-d prediction, for the reliability
+    persistency: np.ndarray  # (k,)
+    var_persistency: np.ndarray  # (k,)
+    daily: np.ndarray | None  # (k, maxlen+1) daily yields; None without observations
+    var: np.ndarray  # (n, n) (co)variances among the observations
+
+    @classmethod
+    def none(cls, k: int) -> 'Prediction':
+        return cls(np.zeros((3, k)), np.zeros(k), np.zeros(k), np.zeros(k), np.zeros(k), None, np.zeros((0, 0)))
 
 
-def adjust3x(ntd, dim, length, yearfr, parity, xmilk, meanyld, use3X, maxlen):
-    """Factors to adjust each test day (test3X), the 305-d record (fact3X) and the part record (part3X) for 3X."""
-    lacn = min(parity, LAST)
-    if lacn <= 0:
-        lacn = LAST
-    lacn3 = min(parity, 3)
-    if lacn <= 0:  # sic: the original tests lacn, not lacn3
-        lacn3 = 3
-    adj3x = np.zeros(4, dtype=np.float32)
-    for j in range(4):
-        if use3X == 0:
-            adj3x[j] = 0.
-        elif use3X == 1:
-            adj3x[j] = OLD3X[j, lacn3 - 1]
-        elif use3X == 2:
-            adj3x[j] = NEW3X[j, lacn3 - 1]
-        elif use3X == 3:
-            yrfr = max(min(yearfr, 1999), 1996)
-            year0 = F32(1999 - yrfr) / F32(1999 - 1996)
-            year1 = F32(1.) - year0
-            adj3x[j] = year0 * OLD3X[j, lacn3 - 1] + year1 * NEW3X[j, lacn3 - 1]
-        adj3x[j] = F32(1.0) / (F32(1.0) + adj3x[j])
-    fact3x = np.ones(4)
-    part3x = np.ones(4)
-    lac3x = np.zeros(4)
-    yld3x = np.zeros(4)
-    test3x = np.ones((4, max(ntd, 1)))
-    if ntd == 0:
-        return test3x, fact3x, part3x
-    dimsort = [0] * ntd
-    freq = {}
-    ntd2 = 0
-    for i in range(ntd):
-        if dim[i] <= maxlen:
-            dimsort[i] = dim[i]
-            freq[dim[i]] = xmilk[i]
-            ntd2 += 1
-        for j in range(4):
-            test3x[j, i] = float(adj3x[j]) if xmilk[i] > 2 else 1.0
-    dimsort[:ntd2] = sorted(dimsort[:ntd2])
-    if ntd2 == 0 or dimsort[0] > maxlen or dimsort[0] <= 0:
-        return test3x, fact3x, part3x
-    a3x = np.ones(4)
-    begin1 = begin2 = end1 = end2 = 0
-    for i in range(ntd2):
-        end1 = min(dimsort[i], 305)
-        end2 = min(dimsort[i], length)
-        for j in range(4):
-            a3x[j] = float(adj3x[j]) if freq.get(dimsort[i], 0) > 2 else 1.0
-            if i > 0:
-                lac3x[j] -= meanyld[j, begin1] / a3x[j]
-            lac3x[j] += meanyld[j, end1] / a3x[j]
-            if i > 0:
-                yld3x[j] -= meanyld[j, begin2] / a3x[j]
-            yld3x[j] += meanyld[j, end2] / a3x[j]
-        begin1, begin2 = end1, end2
-    for j in range(4):
-        if end1 < 305:
-            lac3x[j] += (meanyld[j, 305] - meanyld[j, end1]) / a3x[j]
-        if end1 < length:  # sic: end1, not end2
-            yld3x[j] += (meanyld[j, length] - meanyld[j, end2]) / a3x[j]
-        fact3x[j] = 1. if lac3x[j] == 0. else meanyld[j, 305] / lac3x[j]
-        part3x[j] = 1. if yld3x[j] == 0. else meanyld[j, length] / yld3x[j]
-    return test3x, fact3x, part3x
+def predict(obs: list[Obs], dev: np.ndarray, traits: tuple, tab: ParityTables, lacn: int, varfac: np.ndarray,
+            agefac: np.ndarray, length: int, laclen: int, maxlen: int) -> Prediction:
+    """Selection-index prediction of `traits`: each result is its covariances with the observations, times the inverse
+    of the observations' (co)variances, times their deviations `dev` from the herd's curve."""
+    if not obs:
+        return Prediction.none(len(traits))
+    od = ObsDays(obs)
+    targets = np.array(traits)
+    vf, af = varfac[od.trait], agefac[od.trait]  # by observation
+    var = mirrored(vary_matrix(od, tab.sd, lacn) * vf[:, None] * vf[None, :] / (af[:, None] * af[None, :]))
+    vinv = np.linalg.inv(var)
+    weights = vinv @ dev
+    scale = vf * varfac[targets, None] / af  # (k, n): each predicted trait with each observation
+    to_end = {e: covary(tab.covari[e], od)[targets] * scale for e in {305, 365, laclen}}
+    persistency = covary(tab.covd, od)[targets] * scale
+    true_days = vary_true_days(od, tab.sd, lacn, maxlen, traits)  # (n, k, maxlen+1)
+    to_date = true_days[:, :, 1:length + 1].sum(axis=2).T * scale
+    daily = [(true_days[:, k].T * vf * varfac[t] / (af * agefac[t])) @ weights for k, t in enumerate(traits)]
+    return Prediction(yields=np.array([to_end[e] @ weights for e in (305, 365, laclen)]), to_date=to_date @ weights,
+                      var305=((to_end[305] @ vinv) * to_end[305]).sum(axis=1), persistency=persistency @ weights,
+                      var_persistency=((persistency @ vinv) * persistency).sum(axis=1), daily=np.array(daily),
+                      var=var)
+
+
+def bumpiness(obs: list[Obs], dev: np.ndarray, var: np.ndarray, x305: float) -> float:
+    """How much a trait's test days jump about: the squared changes between successive standardized deviations over
+    what the correlations between neighbours lead one to expect."""
+    if len(obs) < 2:
+        return 0.
+    sd = np.sqrt(np.diagonal(var))
+    z = (dev * 305 / (x305 * sd))[np.argsort([o.dim for o in obs])]
+    # sic: the neighbours' correlations are taken in the order the test days came, not in order of days in milk
+    expected = (2. * (1. - np.diagonal(var, -1) / (sd[1:] * sd[:-1]))).sum()
+    with np.errstate(divide='ignore', invalid='ignore'):
+        b = (np.diff(z) ** 2).sum() / expected
+    return 0. if b < 0 else 99. if b > 99. else float(b)
 
 
 def bestpred(test_days: list, herdavg, agefac, cowid: str = 'H', fresh: str = '20000101', parity: int = 2,
@@ -201,306 +352,91 @@ def bestpred(test_days: list, herdavg, agefac, cowid: str = 'H', fresh: str = '2
     calving to the last test or to the end of the record (default: the last test day)."""
     s = settings or Settings()
     maxlen, laclen = s.maxlen, s.laclen
-    td = list(test_days)
+    test_days = list(test_days)
     if length is None:
-        length = max((t.dim for t in td), default=0)
+        length = max((t.dim for t in test_days), default=0)
+    length = min(length, maxlen)
     agefac = np.array(agefac, dtype=np.float64)
-    herdavg = np.array(herdavg, dtype=np.float64)
+    yearfr = int(fresh[:4]) if fresh[:4].strip().isdigit() else 0
 
-    # Inputs as BESTPRED's arrays (1 test day minimum, as the original pads an empty lactation).
-    tstdays = len(td)
-    ntd = 1 if tstdays <= 0 else min(tstdays, MAXTD)
-    dim = [t.dim for t in td[:ntd]] or [maxlen + 1]
-    super_ = [t.super for t in td[:ntd]] or [0]
-    xmilk = [t.times_milked for t in td[:ntd]] or [0]
-    weigh = [t.times_weighed for t in td[:ntd]] or [0]
-    sample = [t.times_sampled for t in td[:ntd]] or [0]
-    mrd = [t.mrd for t in td[:ntd]] or [0]
-    yld = np.zeros((4, ntd))
-    for i, t in enumerate(td[:ntd]):
-        yld[:, i] = (t.milk, t.fat, t.protein, t.scs)
-
-    brdyld, brdsd = BRDYLD.copy(), BRDSD.copy()
-    if s.units_in == 'P':
-        yld[0] = yld[0] / np.float64(LB)
-        herdavg[:3] = herdavg[:3] / np.float64(LB)
-        brdyld[:, :3, :] = brdyld[:, :3, :] / LB
-        brdsd[:, :3] = brdsd[:, :3] / LB
-
+    # The standard curve for the cow's breed and parity group (and region and calving season, when the curves use them).
     brd = breed_index(cowid, s.breed_unknown)
     if s.method in 'LW' and s.method_scs in 'LG':
         herdstate = '00'
-    if herdstate == '00':
-        region, season = 2, 1
-    else:
-        region, season = state_to_region(herdstate), date_to_season(fresh)
-
-    lacn = min(parity, LAST)
-    if lacn <= 0:
-        lacn = LAST
+    region, season = (2, 1) if herdstate == '00' else (state_to_region(herdstate), date_to_season(fresh))
+    lacn = min(parity, LAST) if parity > 0 else LAST
     tab = parity_tables(lacn, brd, region, season, s.method, s.method_scs, maxlen, laclen, s.units_in, tuple(s.dim0))
-    if length > maxlen:
-        length = maxlen
 
-    # Exclude duplicate test days and overlapping LER segments.
-    dimvec = np.zeros(maxlen + 2, dtype=int)  # day -> 1-based index of the test that owns it
-    for i in range(ntd):
-        if dim[i] <= maxlen and dim[i] >= 1:
-            if dim[i] - mrd[i] < 0:
-                mrd[i] = dim[i]
-            for k in range(1, mrd[i] + 1):
-                d = dim[i] - k + 1
-                if dimvec[d] > 0:
-                    if mrd[i] > 1:
-                        mrd[i] = k - 1
-                        break
-                else:
-                    dimvec[d] = i + 1
+    tests = TestDays.read(test_days, s)
+    test3x, fact3x, part3x = adjust3x(tests.dim, tests.xmilk, length, yearfr, parity, tab.meanyld, s.use3X, maxlen)
+    herd = Herd.scale(np.array(herdavg, dtype=np.float64), tab, brd, lacn, yearfr, fact3x, laclen, s.units_in == 'P')
+    varfac = herd.varfac
 
-    yearfr = int(fresh[:4]) if fresh[:4].strip().isdigit() else 0
-    test3x, fact3x, part3x = adjust3x(ntd, dim, length, yearfr, parity, xmilk, tab.meanyld, s.use3X, maxlen)
-
-    herd305 = np.zeros((2, 4))
-    herd365 = np.zeros((2, 4))
-    herd999 = np.zeros((2, 4))
-    hratio = np.zeros(4)
-    varfac = np.zeros(4)
-    std = np.full((2, 4, maxlen + 1), -999.0)
-    for j in range(4):
-        if herdavg[j] <= 0.:
-            herdavg[j] = brdyld[brd - 1, j, lacn - 1]  # sic: the year-group index is the parity group
-        herd305[0, j] = herdavg[j] * X305[j]
-        herd305[0, j] = herd305[0, j] * fact3x[j]
-        if herd305[0, j] <= 0.:
-            herd305[0, j] = brdyld[brd - 1, j, 0 if yearfr < 2000 else 1] * X305[j]
-        hratio[j] = herd305[0, j] / tab.meanyld[j, 305]
-        curve = tab.dyield[j, 1:].astype(np.float64) * hratio[j]
-        std[0, j, 1:] = curve
-        sum305, sum365, sum999 = curve[:305].sum(), curve[:365].sum(), curve[:laclen].sum()
-        herd365[0, j] = herd305[0, j] * (sum365 / sum305)
-        herd999[0, j] = herd305[0, j] * (sum999 / sum305)
-        varfac[j] = np.float64(F32(brdsd[brd - 1, j] * F32(305.))) / np.sqrt(tab.stdvar[j])
-
-    yldvec = np.zeros((2, 16))
-    persvec = np.zeros(4)
-    relyld = np.zeros(4)
-    relpers = np.zeros(4)
-    regrel = np.zeros(4)
-    dcrvec = np.zeros(4)
-    bump = np.zeros(4)
+    # Mature-equivalent results, a trait at a time: yields to 305 d, 365 d, laclen and to date, and the rest.
+    me = np.zeros((4, 4))
+    persistency, rel_yield, rel_persistency, bump = np.zeros(4), np.zeros(4), np.zeros(4), np.zeros(4)
     ntests = np.zeros(4, dtype=int)
-    daily_bp = np.full((2, 4, maxlen + 1), -999.0)
-
-    def usable(i):
-        return 1 <= dim[i] <= maxlen and dimvec[dim[i]] == i + 1
-
-    def edit(i, j):
-        """The test-day edits BESTPRED applies (in place) before using trait j of test i; False if not usable."""
-        if sample[i] > xmilk[i]:
-            sample[i] = xmilk[i]
-        if mrd[i] > 1:
-            weigh[i] = xmilk[i]
-        if weigh[i] < 1:
-            yld[j, i] = 0.
-        if sample[i] < 1:
-            yld[1, i] = 0.
-            yld[2, i] = 0.
-            if yld[3, i] > 0.:
-                sample[i] = 1
-        if yld[j, i] <= 0.:
-            return False
-        if j in (1, 2):
-            yld[j, i] = yld[0, i] * yld[j, i] / 100.
-        return True
-
-    def observation(i, j):
-        return Obs(dim[i], j, super_[i], xmilk[i], weigh[i] if j == 0 else sample[i], mrd[i])
-
-    def deviation(i, j):
-        return yld[j, i] * test3x[j, i] - ymean(tab, j, dim[i], mrd[i], hratio) / agefac[j]
-
-    # ................................................ multi-trait best prediction
-    if s.mtrait > 1:
-        obs, dev = [], []
-        for i in range(ntd):
-            if not usable(i):
+    daily_bp = np.full((2, 4, maxlen + 1), MISSING)
+    for traits in TRAIT_GROUPS[s.mtrait]:
+        obs, day = tests.observations(traits)
+        # Each observation as a deviation: what was recorded, less what the herd's curve expects of that day.
+        dev = np.array([tests.yld[o.trait, i] * test3x[o.trait, i]
+                        - ymean(tab, o.trait, o.dim, o.mrd, herd.ratio) / agefac[o.trait] for o, i in zip(obs, day)])
+        p = predict(obs, dev, traits, tab, lacn, varfac, agefac, length, laclen, maxlen)
+        for k, j in enumerate(traits):
+            ntests[j] = sum(o.mrd if j == 0 else 1 for o in obs if o.trait == j)  # an LER segment counts its days
+            me[:3, j] = p.yields[:, k] + herd.yields[:, j]
+            if length != 0:
+                me[3, j] = p.to_date[k] + tab.meanyld[j, length] * herd.ratio[j]
+            rel_yield[j] = p.var305[k] / (tab.stdvar[j] * varfac[j] ** 2)
+            persistency[j] = p.persistency[k]
+            rel_persistency[j] = p.var_persistency[k] / varfac[j] ** 2
+            if p.daily is None:
                 continue
-            for j in range(4):
-                if not edit(i, j) or j + 1 > s.mtrait:
-                    continue
-                ntests[j] += 1
-                if j == 0:
-                    ntests[0] += mrd[i] - 1
-                obs.append(observation(i, j))
-                dev.append(deviation(i, j))
-        size = len(obs)
-        if size == 0:
-            multi = {e: np.zeros(4) for e in (305, 365, laclen)}
-            vari305 = np.zeros((4, 4))
-            persist = np.zeros(4)
-            dvari = np.zeros((4, 4))
-            partrec = np.zeros(4)
-        else:
-            dev = np.array(dev)
-            od = ObsDays(obs)
-            trait_of = od.trait
-            vf, af = varfac[trait_of], agefac[trait_of]
-            var = mirrored(vary_matrix(od, tab.sd, lacn) * vf[:, None] * vf[None, :] / (af[:, None] * af[None, :]))
-            vinv = np.linalg.inv(var)
-            scale = vf * varfac[:, None] / af  # (4, size): lactation trait k with each observation
-            cov = {e: covary(tab.covari[e], od) * scale for e in (305, 365, laclen)}
-            dcov = covary(tab.covd, od) * scale
-            raw = vary_true_days(od, tab.sd, lacn, maxlen)  # (size, 4, maxlen+1)
-            covsum = (raw[:, :, 1:length + 1].sum(axis=2).T * varfac[trait_of] * varfac[:, None] / agefac[trait_of])
-            multi = {e: cov[e] @ vinv @ dev for e in cov}
-            vari305 = cov[305] @ vinv @ cov[305].T
-            for j in range(s.mtrait):
-                curves = raw[:, j, :].T * varfac[trait_of] * varfac[j] / (agefac[trait_of] * agefac[j])
-                graph = curves @ vinv @ dev
-                daily_bp[0, j, 1:] = graph[1:]
-            partrec = covsum @ vinv @ dev
-            persist = dcov @ vinv @ dev
-            dvari = dcov @ vinv @ dcov.T
-        for l in range(4):
-            yldvec[0, l] = multi[305][l] + herd305[0, l]
-            yldvec[0, 4 + l] = multi[365][l] + herd365[0, l]
-            yldvec[0, 8 + l] = multi[laclen][l] + herd999[0, l]
-            if s.mtrait < l + 1 or length == 0:
-                yldvec[0, 12 + l] = 0.
-            else:
-                yldvec[0, 12 + l] = partrec[l] + tab.meanyld[l, length] * hratio[l]
-            relyld[l] = vari305[l, l] / (tab.stdvar[l] * varfac[l] ** 2)
-            regrel[l] = relyld[l]
-            dcrvec[l] = 100. * relyld[l] / RMONTH[l, lacn - 1]
-            persvec[l] = persist[l]
-            relpers[l] = dvari[l, l] / varfac[l] ** 2
+            if len(traits) > 1:
+                daily_bp[0, j, 1:] = p.daily[k, 1:]
+            else:  # single-trait: also its bumpiness; sic: a day that is exactly zero is left as missing
+                daily_bp[0, j, 1:] = np.where(p.daily[k, 1:] != 0., p.daily[k, 1:], MISSING)
+                bump[j] = bumpiness(obs, dev, p.var, np.float64(X305[j]))
+    dcr = 100. * rel_yield / RMONTH[:, lacn - 1]
 
-    # ................................................ single-trait estimates
-    if s.mtrait < 4:
-        st_start = 0 if s.mtrait == 1 else 3
-        for j in range(st_start, 4):
-            ntests[j] = 0
-            obs, dev, order, zdev = [], [], [], {}
-            for i in range(ntd):
-                if not usable(i) or not edit(i, j):
-                    continue
-                ntests[j] += 1
-                if j == 0:
-                    ntests[0] += mrd[i] - 1
-                obs.append(observation(i, j))
-                dev.append(deviation(i, j))
-                order.append(i)
-            size = len(obs)
-            od = ObsDays(obs)
-            var = mirrored(vary_matrix(od, tab.sd, lacn) * varfac[j] ** 2 / agefac[j] ** 2)
-            for a, i in enumerate(order):
-                zdev[i] = dev[a] * 305 / (np.float64(X305[j]) * np.sqrt(var[a, a]))
-            # Bumpiness: changes between successive test days against their expected size.
-            if size > 1:
-                dimsort = sorted(o.dim for o in obs)
-                bumpsd = varb = 0.
-                for k in range(1, size):
-                    zdif = zdev[dimvec[dimsort[k]] - 1] - zdev[dimvec[dimsort[k - 1]] - 1]
-                    bumpsd += zdif ** 2
-                    varb += 2. * (1. - var[k, k - 1] / np.sqrt(var[k, k] * var[k - 1, k - 1]))  # sic: unsorted k
-                with np.errstate(divide='ignore', invalid='ignore'):
-                    b = np.float64(bumpsd) / np.float64(varb)
-                bump[j] = 0. if b < 0 else 99. if b > 99. else b
-            if j == 0:
-                regrel[0] = relyld[0]
-            if size == 0:
-                single = {e: 0. for e in (305, 365, laclen)}
-                vari = 0.
-                pers = 0.
-                dvar = 0.
-                partial = 0.
-            else:
-                dev = np.array(dev)
-                vinv = np.linalg.inv(var)
-                cov = {e: covary(tab.covari[e], od)[j] * varfac[j] ** 2 / agefac[j] for e in (305, 365, laclen)}
-                dcov = covary(tab.covd, od)[j] * varfac[j] ** 2 / agefac[j]
-                raw = vary_true_days(od, tab.sd, lacn, maxlen, traits=(j,))[:, 0]  # (size, maxlen+1)
-                single = {e: cov[e] @ vinv @ dev for e in (305, 365, laclen)}
-                vari = cov[305] @ vinv @ cov[305]
-                curve = raw.T * varfac[j] ** 2 / agefac[j] ** 2
-                graph = curve @ vinv @ dev
-                daily_bp[0, j, 1:] = np.where(graph[1:] != 0., graph[1:], -999.)
-                covsum = raw[:, 1:length + 1].sum(axis=1) * varfac[j] ** 2 / agefac[j]
-                partial = covsum @ vinv @ dev
-                pers = dcov @ vinv @ dev
-                dvar = dcov @ vinv @ dcov
-            yldvec[0, j] = single[305] + herd305[0, j]
-            yldvec[0, 4 + j] = single[365] + herd365[0, j]
-            yldvec[0, 8 + j] = single[laclen] + herd999[0, j]
-            if length == 0:
-                yldvec[0, 12 + j] = 0.
-            else:
-                yldvec[0, 12 + j] = partial + tab.meanyld[j, length] * hratio[j]
-            relyld[j] = vari / (tab.stdvar[j] * varfac[j] ** 2)
-            regrel[j] = relyld[j]
-            dcrvec[j] = 100. * relyld[j] / RMONTH[j, lacn - 1]
-            persvec[j] = pers
-            relpers[j] = dvar / varfac[j] ** 2
-
-    # ................................................ actual yields, units, outputs
-    for j in range(4):
-        scale = agefac[j] * fact3x[j]
-        for c in (j, j + 4, j + 8):
-            yldvec[1, c] = yldvec[0, c] / scale
-        herd305[1, j] = herd305[0, j] / scale
-        herd365[1, j] = herd365[0, j] / scale
-        herd999[1, j] = herd999[0, j] / scale
-        yldvec[1, j + 12] = yldvec[0, j + 12] / (agefac[j] * part3x[j])
-    lb = np.float64(LB)
-    if s.units_out == 'P':
-        for j in range(3):
-            yldvec[:, [j, j + 4, j + 8, j + 12]] *= lb
-            herd305[:, j] *= lb
-            herd365[:, j] *= lb
-            herd999[:, j] *= lb
-    yldvec[:, 3] /= 305.
-    yldvec[:, 7] /= 365.
-    yldvec[:, 11] /= laclen
-    yldvec[:, 15] = yldvec[:, 15] / length if length > 0 else 0.
+    # Actual yields from mature equivalent, output units, and SCS as a mean rather than a sum over the days.
+    lb = np.float64(LB) if s.units_out == 'P' else 1.
+    record_3x = np.array([fact3x, fact3x, fact3x, part3x])  # the part record has its own 3X factor
+    yields = np.array([me, me / (agefac * record_3x)])  # (ME / actual, endpoint, trait)
+    herd305 = np.array([herd.yields[0], herd.yields[0] / (agefac * fact3x)])
+    yields[:, :, :3] *= lb
+    herd305[:, :3] *= lb
+    yields[:, :3, 3] /= (305., 365., laclen)
+    yields[:, 3, 3] = yields[:, 3, 3] / length if length > 0 else 0.
     herd305[:, 3] /= 305.
-    herd365[:, 3] /= 365.
-    herd999[:, 3] /= laclen
 
-    if s.mtrait == 4:
-        method = ('MT',) * 4
-    elif s.mtrait == 1:
-        method = ('ST',) * 4
-    else:
-        method = ('MT', 'MT', 'MT', 'ST')
-    dcr_c = (dcrvec[1] + dcrvec[2]) / 2.
-    if ntests[2] == 0:
-        dcr_c = dcrvec[1]
-
-    yvec = np.zeros((2, 4))
+    # Expanded yields: the prediction regressed back out from the herd mean (persistency for a single-trait SCS).
     with np.errstate(divide='ignore', invalid='ignore'):
-        for j in range(4):
-            if s.mtrait > 1:
-                yvec[0, j] = herd305[0, j] + (yldvec[0, j] - herd305[0, j]) / regrel[j]
-                yvec[1, j] = herd305[1, j] + (yldvec[1, j] - herd305[1, j]) / regrel[j]
-                if s.mtrait == 3 and j == 3:
-                    yvec[0, j] = persvec[j] / relpers[j]
-                    yvec[1, j] = yvec[0, j]
-            else:
-                yvec[0, j] = persvec[j] if relpers[j] == 0 else persvec[j] / relpers[j]
-                yvec[1, j] = yvec[0, j]
+        if s.mtrait > 1:
+            yvec = herd305 + (yields[:, 0] - herd305) / rel_yield
+            if s.mtrait == 3:
+                yvec[:, 3] = persistency[3] / rel_persistency[3]
+        else:
+            yvec = np.tile(np.where(rel_persistency == 0, persistency, persistency / rel_persistency), (2, 1))
     yvec[:, 3] /= 305.
 
     # Daily curves: the herd's, and the cow's deviation from it, mature equivalent then actual.
-    for j in range(4):
-        scale = agefac[j] * fact3x[j]
-        std[1, j] = np.where(std[0, j] > -999., std[0, j] / scale, std[1, j])
-        daily_bp[1, j] = np.where(daily_bp[0, j] > -999., daily_bp[0, j] / scale, daily_bp[1, j])
+    def rescaled(curves, factor):
+        return np.where(curves > MISSING, curves * factor, curves)
+
+    actual = (agefac * fact3x)[:, None]
+    daily_herd = np.array([herd.curve, np.where(herd.curve > MISSING, herd.curve / actual, MISSING)])
+    daily_bp[1] = np.where(daily_bp[0] > MISSING, daily_bp[0] / actual, MISSING)
+    herdavg = herd.avg.copy()
     if s.units_out == 'P':
-        std[:, :3] = np.where(std[:, :3] > -999., std[:, :3] * lb, std[:, :3])
-        daily_bp[:, :3] = np.where(daily_bp[:, :3] > -999., daily_bp[:, :3] * lb, daily_bp[:, :3])
+        daily_herd[:, :3] = rescaled(daily_herd[:, :3], lb)
+        daily_bp[:, :3] = rescaled(daily_bp[:, :3], lb)
         herdavg[:3] = herdavg[:3] * lb
 
-    return Result(yldvec=yldvec, persistency=persvec, rel_yield=relyld, rel_persistency=relpers, dcr=dcrvec,
-                  dcr_milk=dcrvec[0], dcr_components=dcr_c, dcr_scs=dcrvec[3], yvec=yvec, herd305=herd305,
-                  herdavg=herdavg, bump=bump, ntests=ntests, method=method, agefac=agefac, fact3X=fact3x,
-                  daily_bp=daily_bp, daily_herd=std)
+    return Result(yldvec=yields.reshape(2, 16), persistency=persistency, rel_yield=rel_yield,
+                  rel_persistency=rel_persistency, dcr=dcr, dcr_milk=dcr[0],
+                  dcr_components=dcr[1] if ntests[2] == 0 else (dcr[1] + dcr[2]) / 2., dcr_scs=dcr[3], yvec=yvec,
+                  herd305=herd305, herdavg=herdavg, bump=bump, ntests=ntests,
+                  method=tuple('MT' if len(g) > 1 else 'ST' for g in TRAIT_GROUPS[s.mtrait] for _ in g),
+                  agefac=agefac, fact3X=fact3x, daily_bp=daily_bp, daily_herd=daily_herd)

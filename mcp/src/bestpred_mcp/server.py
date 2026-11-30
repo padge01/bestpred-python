@@ -16,8 +16,8 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .herd import (InputProblem, Lactation, breed_letter, curve, herd_summary, parse_date, read_herd, rows_to_csv, run,
-                   state_code, summary, tests_used)
+from .herd import (InputProblem, Lactation, breed_letter, curve, herd_summary, not_counted, parse_date, read_herd,
+                   rows_to_csv, run, state_code, summary, tests_used)
 from bestpred import TestDay, age_factors
 from bestpred.core import MAXTD
 
@@ -35,6 +35,8 @@ WRITES_NEW_FILE = dict(readOnlyHint=False, destructiveHint=False, idempotentHint
 HOSTED_MAX_LACTATIONS = 5000
 HOSTED_SECONDS = 40  # of the 60 a hosted call may take: daily weights for a large herd are slow
 HOSTED_TABLE_ROWS = 300
+SAME_DAY = ('Test days on a day already tested, or past day 365, are not used, as in USDA\'s program. If milkings were '
+            'weighed separately, add them into one test day per day.')
 
 
 class MilkTest(BaseModel):
@@ -94,6 +96,8 @@ def build_server(hosted: bool = False) -> MCPServer:
         out.pop('cow')
         if not me_known:
             out['note'] = 'Mature equivalent not given: it needs age_months and state.'
+        if 'tests_same_day_or_past_365' in out:
+            out['test_days_note'] = SAME_DAY
         return out
 
     @mcp.tool(title='A cow\'s expected daily milk', annotations=ToolAnnotations(title='A cow\'s expected daily milk', **READ_ONLY),
@@ -109,6 +113,9 @@ def build_server(hosted: bool = False) -> MCPServer:
         out = {'units': units, 'points': curve(res, every=max(1, min(int(every), 30)))}
         if len(tests_used(lac, match_usda)) < len(lac.tests):
             out['tests_not_used'] = len(lac.tests) - MAXTD
+        if not_counted(tests_used(lac, match_usda)):
+            out['tests_same_day_or_past_365'] = not_counted(tests_used(lac, match_usda))
+            out['test_days_note'] = SAME_DAY
         return out
 
     @mcp.tool(title='Mature-equivalent factors', annotations=ToolAnnotations(title='Mature-equivalent factors', **READ_ONLY),
@@ -130,9 +137,9 @@ def build_server(hosted: bool = False) -> MCPServer:
                 'mature equivalent). Returns a summary by parity and the least persistent cows')
 
     def herd(lacs: list[Lactation], skipped: int, herd_avg, units: str, state: int,
-             match_usda: bool) -> tuple[list[dict], dict]:
+             match_usda: bool, stop: float | None = None) -> tuple[list[dict], dict]:
+        """Every lactation, until `stop` (time.monotonic()) if one is given."""
         rows, problems, out_of_time = [], [], 0
-        stop = time.monotonic() + HOSTED_SECONDS if hosted else None
         for lac in lacs:
             if stop is not None and time.monotonic() > stop:
                 out_of_time += 1
@@ -145,7 +152,7 @@ def build_server(hosted: bool = False) -> MCPServer:
         late = (f'{out_of_time} lactations were not computed: the hosted service ran out of time. Send fewer at '
                 'once, or install it locally: uvx bestpred-mcp')
         if not rows:
-            raise ToolError(late if out_of_time else 'No lactation could be computed. ' + ' '.join(problems[:3]))
+            raise ToolError(' '.join(([late] if out_of_time else ['No lactation could be computed.']) + problems[:3]))
         out = {'lactations': len(rows), 'rows_skipped': skipped, 'units': units, **herd_summary(rows)}
         if not state and any(lac.age_months is not None for lac in lacs):
             out['note'] = 'Ages were given but no state: mature equivalent needs the state too.'
@@ -153,6 +160,9 @@ def build_server(hosted: bool = False) -> MCPServer:
         if cut:
             out['test_days_note'] = (f"{cut} lactations have more than {MAXTD} test days; only the first {MAXTD} were "
                                      "used, as USDA's program does (match_usda).")
+        same_day = sum('tests_same_day_or_past_365' in r for r in rows)
+        if same_day:
+            out['same_day_note'] = f'{same_day} lactations have test days that were not used. ' + SAME_DAY
         if out_of_time:
             out['out_of_time'] = late
         if problems:
@@ -165,13 +175,14 @@ def build_server(hosted: bool = False) -> MCPServer:
         def herd_lactations(csv_text: str, state: str = '', herd_milk: HerdAverage = 0, herd_fat: HerdAverage = 0,
                             herd_protein: HerdAverage = 0, herd_scs: HerdAverage = 0, units: str = 'lb',
                             match_usda: MatchUsda = False) -> dict:
+            stop = time.monotonic() + HOSTED_SECONDS  # from the start of the call: reading a big CSV takes time too
             try:
                 lacs, skipped = read_herd(csv_text)
                 if len(lacs) > HOSTED_MAX_LACTATIONS:
                     raise InputProblem(f'{len(lacs):,} lactations is more than the hosted limit of '
                                        f'{HOSTED_MAX_LACTATIONS:,}. Install it locally: uvx bestpred-mcp')
                 rows, out = herd(lacs, skipped, (herd_milk, herd_fat, herd_protein, herd_scs), units,
-                                 state_code(state), match_usda)
+                                 state_code(state), match_usda, stop)
             except (InputProblem, ValueError) as e:
                 raise ToolError(str(e)) from e
             if len(rows) <= HOSTED_TABLE_ROWS:

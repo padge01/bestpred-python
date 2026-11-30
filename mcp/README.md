@@ -54,7 +54,8 @@ Then ask your agent, for example: "Work out 305-day milk for every cow in `tests
 
 Pounds by default; pass `units: "kg"` for kilograms. With no herd average given, the breed average is used. There is
 no limit on test days, so daily milk weights all count (to day 365); `match_usda: true` keeps only a lactation's
-first 50, as USDA's own program does.
+first 50, as USDA's own program does. Send one test day per day, with milkings weighed separately added together: a
+second test on the same day is not used, and results say how many were left out (`tests_same_day_or_past_365`).
 
 ## What stays on your computer
 

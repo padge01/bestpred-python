@@ -12,6 +12,8 @@ from datetime import date, datetime
 from bestpred import Settings, TestDay, age_factors, bestpred
 from bestpred.core import MAXTD
 
+MAXLEN = Settings.maxlen  # the last day in milk bestpred reads: 365
+
 # USDA's 2-digit state codes (BESTPRED's ClimateRegions file), by postal code.
 STATES = {
     'ME': 11, 'NH': 12, 'VT': 13, 'MA': 14, 'RI': 15, 'CT': 16, 'NY': 21, 'NJ': 22, 'PA': 23, 'OH': 31, 'IN': 32,
@@ -86,6 +88,16 @@ def tests_used(lac: Lactation, match_usda: bool) -> list[TestDay]:
     return lac.tests[:MAXTD] if match_usda else lac.tests
 
 
+def not_counted(tests: list[TestDay]) -> int:
+    """Test days bestpred leaves out, as USDA's program does: a second test on a day already tested, or a day past 365.
+    Milkings weighed separately must be added into one test day."""
+    seen, n = set(), 0
+    for t in tests:
+        n += t.dim > MAXLEN or t.dim in seen
+        seen.add(t.dim)
+    return n
+
+
 def run(lac: Lactation, herd_avg: tuple[float, float, float, float], units: str, state: int,
         match_usda: bool = False):
     """bestpred() for one lactation, with USDA's mature-equivalent factors when the cow's age and state are known."""
@@ -125,6 +137,8 @@ def summary(lac: Lactation, res, me_known: bool, units: str, match_usda: bool = 
                     'protein_305_me': round(me['protein']['305'])})
     if len(used) < len(lac.tests):
         out['tests_not_used'] = len(lac.tests) - len(used)
+    if not_counted(used):
+        out['tests_same_day_or_past_365'] = not_counted(used)
     return out
 
 

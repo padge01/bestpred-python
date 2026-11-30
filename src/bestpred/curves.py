@@ -1,5 +1,9 @@
 """Standard lactation curves and test-day (co)variances: subroutine interpolate() and functions vary() and covary().
 
+vary() and covary() are worked here for all of a lactation's observations at once, as whole arrays, rather than a pair
+at a time as the Fortran calls them: the arithmetic of each element is the same, and tests/test_curves.py checks it
+against the pair-at-a-time form.
+
 Index conventions: traits 0-3 are milk, fat, protein and SCS; parity group `lacn` is 1 (first) or 2 (later); days in
 milk are 1-based, so arrays indexed by day carry an unused slot 0.
 """
@@ -116,12 +120,10 @@ class Obs:
     mrd: int  # milk-recorded days averaged together (LER)
 
     def days(self) -> np.ndarray:
+        """The days the observation covers: all of an LER segment for milk, its middle day for a component."""
         if self.trait > 0:
             return np.array([self.dim - (self.mrd - 1) // 2])
         return np.arange(self.dim - self.mrd + 1, self.dim + 1)
-
-
-TRUE_DAY = dict(super=1, xmilk=2, sample=2, mrd=1)
 
 
 def _err(super_code: int) -> np.float32:
@@ -131,40 +133,94 @@ def _err(super_code: int) -> np.float32:
     return F32(0.)
 
 
-def vary(a: Obs, b: Obs, sd: np.ndarray, lacn: int) -> float:
-    """(Co)variance of two test-day observations: the mean over the days each covers. `sd` is (4, maxlen+1)."""
-    di, dj = a.days(), b.days()
-    i, j = np.meshgrid(di, dj, indexing='ij')
-    same = i == j
-    corr = base_corr(a.trait, b.trait, np.abs(i - j), same, lacn)
-    mfp = MFPCORR[a.trait, b.trait]
-    if same.any():
-        ampm = F32(F32(.3) * mfp) * F32(F32(F32(1.) * F32(a.xmilk)) / F32(max(a.sample, b.sample)) - F32(1.))
-        corr = np.where(same, corr + np.float64(ampm), corr)
-        if a.trait == b.trait and DCR_WEIGHT[a.super] == 0.:
-            corr = np.where(same, 1000000., corr)
-    err = F32(np.sqrt(F32(_err(a.super) * _err(b.super)))) * mfp
-    corr = corr + np.float64(F32(err))
-    total = (corr * sd[a.trait, i] * sd[b.trait, j]).sum()
-    return total / len(di) / len(dj)
+ERR = np.array([_err(code) for code in range(len(DCR_WEIGHT))], dtype=np.float32)  # owner-sampler error by code
 
 
-def vary_true_days(a: Obs, sd: np.ndarray, lacn: int, maxlen: int) -> np.ndarray:
-    """vary(a, true day m of trait l) for l = 0..3 and m = 1..maxlen: shape (4, maxlen+1), slot 0 unused."""
-    di = a.days()
-    m = np.arange(1, maxlen + 1)
-    out = np.zeros((4, maxlen + 1))
-    i, mm = np.meshgrid(di, m, indexing='ij')
-    same = i == mm
-    for t in range(4):
-        corr = base_corr(a.trait, t, np.abs(i - mm), same, lacn)
-        mfp = MFPCORR[a.trait, t]
-        ampm = F32(F32(.3) * mfp) * F32(F32(F32(1.) * F32(a.xmilk)) / F32(max(a.sample, 2)) - F32(1.))
-        corr = np.where(same, corr + np.float64(ampm), corr)
-        if a.trait == t and DCR_WEIGHT[a.super] == 0.:
-            corr = np.where(same, 1000000., corr)
-        # A true day is supervised (no owner-sampler error), so the error term is sqrt(err * 0) = 0.
-        out[t, 1:] = (corr * sd[a.trait, i] * sd[t, mm]).sum(axis=0) / len(di)
+class ObsDays:
+    """A lactation's observations laid out day by day, so vary() and covary() can be worked for all of them at once.
+
+    Arrays named `*_day` have one entry per covered day (observations in order, each one's days together); the rest
+    have one entry per observation. Almost always the two are the same: only an LER segment of milk covers several
+    days."""
+
+    def __init__(self, obs: list[Obs]):
+        days = [o.days() for o in obs]
+        self.n = len(obs)
+        self.trait = np.array([o.trait for o in obs], dtype=int)
+        self.count = np.array([len(d) for d in days], dtype=int)
+        self.start = np.cumsum(self.count) - self.count  # each observation's first entry in the day arrays
+        self.day = np.concatenate(days) if days else np.zeros(0, dtype=int)
+        owner = np.repeat(np.arange(self.n), self.count)
+        self.trait_day = self.trait[owner]
+        self.rows = [np.flatnonzero(self.trait_day == t) for t in range(4)]  # each trait's entries in the day arrays
+        self.xmilk_day = np.array([o.xmilk for o in obs], dtype=np.float32)[owner]
+        self.sample_day = np.array([o.sample for o in obs], dtype=int)[owner]
+        super_day = np.array([o.super for o in obs], dtype=int)[owner]
+        self.err_day = ERR[super_day]
+        self.unusable_day = DCR_WEIGHT[super_day] == 0.
+
+    def mean(self, by_day: np.ndarray, axis: int) -> np.ndarray:
+        """Along `axis`, the mean over each observation's days of an array with one entry per covered day."""
+        shape = [1] * by_day.ndim
+        shape[axis] = self.n
+        return np.add.reduceat(by_day, self.start, axis=axis) / self.count.reshape(shape)
+
+
+def _ampm(mfp: np.float32, xmilk: np.ndarray, sample: np.ndarray) -> np.ndarray:
+    """The AM-PM term vary() adds on a shared day: fewer weighings or samples than milkings (single precision)."""
+    return (F32(F32(.3) * mfp) * (xmilk / sample.astype(np.float32) - F32(1.))).astype(np.float64)
+
+
+def vary_matrix(od: ObsDays, sd: np.ndarray, lacn: int) -> np.ndarray:
+    """vary(a, b), the (co)variance of two test-day observations, for every pair: element [a, b], shape (n, n).
+
+    Each is the mean, over the days the two observations cover, of the correlation of their daily yields times the
+    two daily SDs; `sd` is (4, maxlen+1). vary() is not symmetric in its arguments (the AM-PM term uses the first
+    one's milkings), so [a, b] and [b, a] can differ."""
+    if not od.n:
+        return np.zeros((0, 0))
+    by_day = np.zeros((len(od.day), len(od.day)))
+    for t1, p in enumerate(od.rows):
+        for t2, q in enumerate(od.rows):
+            if not p.size or not q.size:
+                continue
+            i, j = od.day[p][:, None], od.day[q][None, :]
+            same = i == j
+            mfp = MFPCORR[t1, t2]
+            corr = base_corr(t1, t2, np.abs(i - j), same, lacn)
+            sample = np.maximum(od.sample_day[p][:, None], od.sample_day[q][None, :])
+            corr = np.where(same, corr + _ampm(mfp, od.xmilk_day[p][:, None], sample), corr)
+            if t1 == t2:
+                corr = np.where(same & od.unusable_day[p][:, None], 1000000., corr)
+            err = np.sqrt(od.err_day[p][:, None] * od.err_day[q][None, :]) * mfp  # single precision
+            corr = corr + err.astype(np.float64)
+            by_day[np.ix_(p, q)] = corr * sd[t1, i] * sd[t2, j]
+    return od.mean(od.mean(by_day, 0), 1)
+
+
+def vary_true_days(od: ObsDays, sd: np.ndarray, lacn: int, maxlen: int, traits=range(4)) -> np.ndarray:
+    """vary(a, true day m of trait l) for every observation a, each l in `traits` and m = 1..maxlen.
+
+    Shape (n, len(traits), maxlen+1), slot 0 unused. A true day is a supervised one of two milkings, weighed and
+    sampled at both, so it adds no owner-sampler error: the error term is sqrt(err * 0) = 0."""
+    out = np.zeros((od.n, len(traits), maxlen + 1))
+    if not od.n:
+        return out
+    m = np.arange(1, maxlen + 1)[None, :]
+    by_day = np.zeros((len(od.day), maxlen))
+    for k, t in enumerate(traits):
+        for ta, p in enumerate(od.rows):
+            if not p.size:
+                continue
+            i = od.day[p][:, None]
+            same = i == m
+            corr = base_corr(ta, t, np.abs(i - m), same, lacn)
+            ampm = _ampm(MFPCORR[ta, t], od.xmilk_day[p], np.maximum(od.sample_day[p], 2))
+            corr = np.where(same, corr + ampm[:, None], corr)
+            if ta == t:
+                corr = np.where(same & od.unusable_day[p][:, None], 1000000., corr)
+            by_day[p] = corr * sd[ta, i] * sd[t, m]
+        out[:, k, 1:] = od.mean(by_day, 0)
     return out
 
 
@@ -221,11 +277,11 @@ def parity_tables(lacn: int, breed: int, region: int, season: int, method: str, 
     return ParityTables(dyield=dyield, sd=sd, meanyld=meanyld, stdvar=stdvar, covari=covari, covd=covd, d0=d0)
 
 
-def covary(tab: ParityTables, trt305: int, trait: int, dim: int, end: int, mrd: int, stat: int) -> float:
-    """Covariance of a test day (trait, dim, mrd) with lactation yield (stat 1) or persistency (stat 2) of trt305."""
-    if trait > 0:
-        days = [dim - (mrd - 1) // 2]
-    else:
-        days = range(dim - mrd + 1, dim + 1)
-    source = tab.covari[end] if stat == 1 else tab.covd
-    return sum(source[trt305, trait, m] for m in days) / len(days)
+def covary(source: np.ndarray, od: ObsDays) -> np.ndarray:
+    """Covariance of every observation with trait k's lactation yield or persistency: shape (4, n).
+
+    `source` is one of ParityTables.covari (yield to an endpoint) or ParityTables.covd (persistency); the covariance
+    is its mean over the days the observation covers (function covary)."""
+    if not od.n:
+        return np.zeros((4, 0))
+    return od.mean(source[:, od.trait_day, od.day], 1)

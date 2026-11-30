@@ -9,6 +9,7 @@ holds the two to the same answers.
 """
 
 from dataclasses import dataclass, field
+import warnings
 
 import numpy as np
 
@@ -16,7 +17,7 @@ from .curves import Obs, ObsDays, ParityTables, covary, parity_tables, vary_matr
 from .tables import BRDSD, BRDYLD, BREEDS, F32, LB, NEW3X, OLD3X, RMONTH, X305
 
 LAST = 2  # parity groups: first, second and later
-MAXTD = 50  # test days used per lactation
+MAXTD = 50  # the test days USDA's program reads from a lactation (maxtd in bestpred.par)
 TRAITS = ('milk', 'fat', 'protein', 'scs')
 # The traits predicted together, by Settings.mtrait: a trait on its own is BESTPRED's single-trait estimate.
 TRAIT_GROUPS = {1: ((0,), (1,), (2,), (3,)), 3: ((0, 1, 2), (3,)), 4: ((0, 1, 2, 3),)}
@@ -37,12 +38,15 @@ class Settings:
     units_out: str = 'P'
     breed_unknown: int = 4  # breed used for an unknown breed code: 1 AY 2 BS 3 GU 4 HO 5 JE 6 MS
     dim0: tuple = (115, 115, 150, 155, 161, 152, 159, 148)  # persistency mid-points, first then later parities
+    maxtd: int | None = None  # test days used, the first so many as given: None for all, 50 (MAXTD) as USDA does
 
     def __post_init__(self):
         if self.mtrait not in (1, 3, 4):
             raise ValueError('mtrait must be 1, 3 or 4')
         if not 0 < self.laclen <= self.maxlen:
             raise ValueError('need 0 < laclen <= maxlen')
+        if self.maxtd is not None and self.maxtd < 1:
+            raise ValueError('maxtd must be 1 or more, or None for every test day')
 
 
 @dataclass
@@ -141,8 +145,11 @@ class TestDays:
 
     @classmethod
     def read(cls, test_days: list, s: Settings) -> 'TestDays':
-        """The first MAXTD test days, in kilograms, cleaned as BESTPRED cleans them."""
-        td = test_days[:MAXTD]
+        """The test days (the first `maxtd` of them when that is set), in kilograms, cleaned as BESTPRED cleans them."""
+        td = test_days if s.maxtd is None else test_days[:s.maxtd]
+        if len(td) < len(test_days):
+            warnings.warn(f'only the first {len(td)} of {len(test_days)} test days were used (Settings.maxtd)',
+                          stacklevel=3)
         n = len(td)
         column = lambda name: np.array([getattr(t, name) for t in td], dtype=int)  # noqa: E731
         yld = np.array([(t.milk, t.fat, t.protein, t.scs) for t in td], dtype=np.float64).reshape(n, 4).T.copy()

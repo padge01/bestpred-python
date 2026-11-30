@@ -137,6 +137,14 @@ res.daily_herd[1, 0] + res.daily_bp[1, 0]   # the cow's predicted daily milk, da
 `bestpred.Settings` holds the options from USDA's `bestpred.par`: single- or multi-trait, the 3X adjustment, lactation
 length, which standard curves, and pounds or kilograms.
 
+**Daily milk weights.** Every test day given is used, so a complete lactation of daily weights comes back as the sum
+of its days. USDA's program reads only a lactation's first 50 test days: `Settings(maxtd=50)` does the same, and warns
+when test days are left out. Daily weights take more work than monthly tests: about 20 ms a lactation against 1 or 2,
+and up to 0.2 s when fat, protein and SCS are daily too. For a large herd, `bestpred.segments(tests)` first averages
+the days into LER segments (the form USDA takes daily recording in), which gives the same milk record in under 10 ms.
+A segment carries one fat, protein and SCS sample, so average only when components are tested less often than about
+weekly.
+
 USDA Format 4 records run straight from the command line and give the program's `results_v2.dcr` lines, or JSON:
 
 ```bash
@@ -153,6 +161,9 @@ Worth knowing:
   for later ones (the year-group index is the parity group).
 - The partial-record 3X factor compares the last test against `end1` (capped at 305 days) instead of `end2`.
 - Duplicate test days are dropped (the first is kept); overlapping LER segments are shortened.
+- USDA's program reads at most 50 test days from a lactation and ignores the rest. That limit is not kept by default
+  (a year of daily weights would be predicted from its first 50 days); `Settings(maxtd=50)` and the tools'
+  `match_usda` bring it back. Format 4 records hold at most 50, so they run as USDA runs them either way.
 - USDA's command-line program replaces a record's length with its last test day (`--keep-length` turns that off
   here), and its parameter reader quietly resets the calving-season curves (C, T, D, U) to linear. Programs that call
   the routine directly can use them, and so can this package.

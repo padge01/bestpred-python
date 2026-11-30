@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from bestpred import Settings, TestDay, bestpred, pday
+from bestpred import Settings, TestDay, bestpred, pday, segments
 from bestpred.format4 import ffmt, fnum
 
 
@@ -40,9 +40,57 @@ def test_kilograms_in_and_out():
     assert kg.yldvec[1, 0] * 2.205 == pytest.approx(lb.yldvec[1, 0], rel=1e-4)
 
 
+def daily_tests(days=305):
+    """Every day weighed, a component test each month: milk as a parlor's meters give it."""
+    rng = np.random.default_rng(4)
+    d = np.arange(1, days + 1)
+    milk = 55 * d ** 0.20 * np.exp(-0.0035 * d) + rng.normal(0, 4, days)
+    return [TestDay(dim=int(k), milk=float(m), **(dict(fat=3.8, protein=3.1, scs=2.5) if k % 30 == 15 else {}))
+            for k, m in zip(d, milk)]
+
+
+def milk305(tests, **settings):
+    res = bestpred(tests, herdavg=(24000, 900, 750, 3.0), agefac=(1, 1, 1, 1), parity=2, settings=Settings(**settings))
+    return res.yields('actual')['milk']['305']
+
+
+def test_a_complete_daily_lactation_is_the_sum_of_its_days():
+    tests = daily_tests()
+    assert milk305(tests) == pytest.approx(sum(t.milk for t in tests), rel=1e-6)
+
+
+def test_maxtd_keeps_the_first_test_days_as_usda_does_and_says_so():
+    tests = daily_tests()
+    with pytest.warns(UserWarning, match='only the first 50 of 305 test days'):
+        limited = milk305(tests, maxtd=50)
+    assert limited == milk305(tests[:50])
+    assert abs(limited - sum(t.milk for t in tests)) > 100  # days 51 to 305 are predicted, not read
+
+
+def test_segments_average_daily_weights_and_keep_the_milk_record():
+    tests = daily_tests()
+    segs = segments(tests)
+    assert len(segs) <= 50 and sum(t.mrd for t in segs) == 305
+    assert sum(t.milk * t.mrd for t in segs) == pytest.approx(sum(t.milk for t in tests))
+    assert sum(1 for t in segs if t.fat > 0) == 10  # each monthly component test kept
+    assert milk305(segs) == pytest.approx(milk305(tests), rel=1e-6)
+
+
+def test_segments_leave_monthly_tests_and_lone_days_alone():
+    monthly = monthly_tests()
+    assert segments(monthly) == monthly
+    scattered = [TestDay(dim=3 * k + 1, milk=70.) for k in range(80)]  # no two days follow one another
+    assert segments(scattered) == scattered
+    mixed = segments([TestDay(dim=k, milk=70., super=2 if k > 100 else 1) for k in range(1, 201)], max_tests=20)
+    assert len(mixed) == 20 and all(t.mrd == 10 for t in mixed)  # no segment runs across the change of code
+    assert {t.super for t in mixed if t.dim <= 100} == {1} and {t.super for t in mixed if t.dim > 100} == {2}
+
+
 def test_settings_are_checked():
     with pytest.raises(ValueError):
         Settings(mtrait=2)
+    with pytest.raises(ValueError):
+        Settings(maxtd=0)
     with pytest.raises(ValueError):
         Settings(laclen=400, maxlen=365)
 

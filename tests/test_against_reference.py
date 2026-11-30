@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from bestpred import Format4, Result, Settings, TestDay, bestpred, format4, run_format4
+from bestpred.core import MAXTD
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tools')]
@@ -67,10 +68,12 @@ def lactations() -> dict:
             'odd': odd}
 
 
+@pytest.mark.filterwarnings('ignore:only the first 50')
 @pytest.mark.parametrize('name, tests', lactations().items())
 @pytest.mark.parametrize('mtrait', [1, 3, 4])
 def test_lactations(name, tests, mtrait):
     for parity, herdavg, length in ((1, (25000, 950, 780, 2.5), None), (3, (0, 0, 0, 0), 250)):
         args = dict(herdavg=herdavg, agefac=(1.05, 1.04, 1.03, 1.0), cowid='J' if parity == 1 else 'H',
-                    fresh='20240315', parity=parity, length=length, herdstate='35', settings=Settings(mtrait=mtrait))
+                    fresh='20240315', parity=parity, length=length, herdstate='35',
+                    settings=Settings(mtrait=mtrait, maxtd=MAXTD))  # the reference keeps USDA's limit
         assert_same(bestpred(tests, **args), reference_bestpred(tests, **args), f'{name}, parity {parity}')

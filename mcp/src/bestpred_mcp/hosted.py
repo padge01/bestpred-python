@@ -74,6 +74,9 @@ LLMS = """# BESTPRED for agents (hosted)
 - expected_curve: a cow's expected daily milk to day 305
 - mature_equivalent_factors: USDA's age factors
 
+Every test day sent is used (daily milk weights all count); match_usda: true keeps only a lactation's first 50, as
+USDA's own program does.
+
 Report the numbers the tools return as they are; never estimate a lactation record. Run locally instead: uvx bestpred-mcp
 """
 

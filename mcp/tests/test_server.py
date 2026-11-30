@@ -231,3 +231,33 @@ async def test_milkings_on_the_same_day_are_reported_not_silently_dropped():
     assert curve['tests_same_day_or_past_365'] == 305
     assert table(herd)['tests_same_day_or_past_365'] == '305' and '1 lactations' in herd['same_day_note']
     assert clean['milk_305'] == round(total) and clean['tests_same_day_or_past_365'] == 1
+
+
+async def test_the_hosted_herd_tool_runs_two_herds_at_a_time(monkeypatch):
+    import threading
+    import anyio
+    from bestpred_mcp import server
+    real, running, most, gate = server.read_herd, [0], [0], threading.Event()
+    lock = threading.Lock()
+    def counted_read(text):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        gate.wait(5)
+        with lock:
+            running[0] -= 1
+        return real(text)
+    monkeypatch.setattr(server, 'read_herd', counted_read)
+    monkeypatch.setattr(server, 'HOSTED_SECONDS', 1)
+    results = []
+    async with Client(build_server(hosted=True)) as c:
+        async def one():
+            results.append(await c.call_tool('herd_lactations', {'csv_text': HERD}))
+        async with anyio.create_task_group() as tg:
+            for _ in range(4):
+                tg.start_soon(one)
+            await anyio.sleep(1.5)  # two are held at the gate; the other two give up waiting for a slot
+            gate.set()
+    assert most[0] == 2
+    busy = [r for r in results if r.is_error and 'busy' in r.content[0].text]
+    assert len(busy) == 2

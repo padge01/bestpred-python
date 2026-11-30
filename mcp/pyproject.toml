@@ -1,6 +1,6 @@
 [project]
 name = "bestpred-mcp"
-version = "0.3.0"
+version = "0.3.1"
 description = "USDA's best prediction of dairy lactation yields (BESTPRED) as tools any AI agent can call: an MCP server for Claude, ChatGPT, Codex, Cursor, VS Code and Gemini CLI."
 readme = "README.md"
 license = "Apache-2.0"

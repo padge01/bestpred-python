@@ -67,6 +67,17 @@ def test_maxtd_keeps_the_first_test_days_as_usda_does_and_says_so():
     assert abs(limited - sum(t.milk for t in tests)) > 100  # days 51 to 305 are predicted, not read
 
 
+def test_maxtd_takes_the_record_length_from_the_test_days_it_keeps():
+    """USDA's program sets the length (to-date yield, part-record 3X) from the last test day it read."""
+    tests = daily_tests()[:120]
+    args = dict(herdavg=(0, 0, 0, 0), agefac=(1, 1, 1, 1), parity=2, fresh='20260301')
+    with pytest.warns(UserWarning):
+        limited = bestpred(tests, settings=Settings(maxtd=50), **args)
+    first50 = bestpred(tests[:50], **args)
+    assert limited.yields('actual')['milk']['to_date'] == first50.yields('actual')['milk']['to_date']
+    assert limited.yields('actual')['milk']['to_date'] < sum(t.milk for t in tests) / 2
+
+
 def test_what_usda_drops_is_still_dropped():
     """Days past 365 and a second test on a day are not used, as in the original; nor is the sum exact when a test
     day is owner-sampler or not every milking was weighed, because those weights carry error."""

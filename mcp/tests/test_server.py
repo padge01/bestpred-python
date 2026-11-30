@@ -201,3 +201,33 @@ async def test_the_hosted_herd_tool_stops_when_its_time_is_up(monkeypatch, tmp_p
     async with Client(build_server()) as c:  # on your own computer there is no limit
         local = data(await c.call_tool('herd_lactations', {'csv_text': HERD, 'out_path': str(tmp_path / 'out.csv')}))
     assert local['lactations'] == 2 and 'out_of_time' not in local
+
+
+async def test_the_hosted_time_limit_counts_reading_the_csv(monkeypatch):
+    import time
+    from bestpred_mcp import server
+    real = server.read_herd
+    def slow_read(text):
+        time.sleep(0.3)
+        return real(text)
+    monkeypatch.setattr(server, 'HOSTED_SECONDS', 0.2)
+    monkeypatch.setattr(server, 'read_herd', slow_read)
+    async with Client(build_server(hosted=True)) as c:
+        late = await c.call_tool('herd_lactations', {'csv_text': HERD})
+    assert late.is_error and 'ran out of time' in late.content[0].text
+
+
+async def test_milkings_on_the_same_day_are_reported_not_silently_dropped():
+    tests, total = daily()
+    halves = [{**t, 'milk': t['milk'] / 2} for t in tests for _ in range(2)]  # each milking as its own row
+    call = {'tests': halves, 'parity': 2, 'fresh': '2026-03-01'}
+    async with Client(build_server()) as c:
+        got = data(await c.call_tool('lactation', call))
+        curve = data(await c.call_tool('expected_curve', call))
+        clean = data(await c.call_tool('lactation', {**call, 'tests': tests + [{'dim': 400, 'milk': 30.0}]}))
+    async with Client(build_server(hosted=True)) as c:
+        herd = data(await c.call_tool('herd_lactations', {'csv_text': herd_csv(halves)}))
+    assert got['tests_same_day_or_past_365'] == 305 and 'one test day per day' in got['test_days_note']
+    assert curve['tests_same_day_or_past_365'] == 305
+    assert table(herd)['tests_same_day_or_past_365'] == '305' and '1 lactations' in herd['same_day_note']
+    assert clean['milk_305'] == round(total) and clean['tests_same_day_or_past_365'] == 1

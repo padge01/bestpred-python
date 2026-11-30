@@ -40,3 +40,6 @@ Original = "https://github.com/wintermind/bestpred"
 [tool.uv.workspace]
 members = ["mcp"]
 exclude = ["plugins/*"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/reference", "/tools", "/README.md", "/LICENSE", "/NOTICE", "/CITATION.cff"]

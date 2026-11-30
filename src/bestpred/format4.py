@@ -11,7 +11,7 @@ import math
 import numpy as np
 
 from .adjust import age_factors, pday
-from .core import Result, Settings, TestDay, bestpred
+from .core import MAXTD, Result, Settings, TestDay, bestpred
 
 
 def fnum(text: str, decimals: int = 0) -> float:
@@ -44,7 +44,7 @@ class Format4:
         col = lambda a, b: r[a - 1:b]  # noqa: E731  (1-based, inclusive, as Fortran T edits)
         ntd = int(fnum(col(249, 250)))
         tds, status = [], []
-        for i in range(min(ntd, 50)):
+        for i in range(min(ntd, MAXTD)):
             seg = r[250 + 23 * i: 250 + 23 * (i + 1)].ljust(23)
             st = int(fnum(seg[4]))
             milk, fat, prot, scs = fnum(seg[13:17], 1), fnum(seg[17:19], 1), fnum(seg[19:21], 1), fnum(seg[21:23], 1)

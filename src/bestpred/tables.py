@@ -116,6 +116,5 @@ NEW3X = fortran_reshape([.12, .09, .10, .00, .14, .10, .11, .00, .14, .10, .11, 
 OLD3X = fortran_reshape([.20, .20, .20, .00, .17, .17, .17, .00, .15, .15, .15, .00], (4, 3))
 
 X305 = np.array([1., 1., 1., 305.], dtype=np.float32)
-X100 = np.array([1., 1., 1., 100.], dtype=np.float32)
 
 BREEDS = 'ABGHJM'

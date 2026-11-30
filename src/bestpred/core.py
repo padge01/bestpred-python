@@ -1,19 +1,19 @@
 """Best prediction of lactation yields and persistency: a line-by-line port of subroutine bestpred() in bestpred.f90.
 
 The structure, names and order of operations follow the Fortran so the two can be read side by side; quirks of the
-original that change results are kept (and noted), because the aim is the same numbers USDA's program gives.
+original that change results are kept (and noted), because the aim is the same numbers USDA's program gives. The one
+departure is speed: the test-day (co)variances come from curves.py as whole matrices, not from a call for each pair.
 """
 
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from .curves import Obs, TRUE_DAY, covary, parity_tables, vary, vary_true_days
+from .curves import Obs, ObsDays, covary, parity_tables, vary_matrix, vary_true_days
 from .tables import BRDSD, BRDYLD, BREEDS, F32, LB, NEW3X, OLD3X, RMONTH, X305
 
 LAST = 2  # parity groups: first, second and later
-MAXTD = 50  # test days used per lactation
-MAXY = 200  # observations used per lactation
+MAXTD = 50  # test days used per lactation (so at most 4 x MAXTD observations: BESTPRED's maxy)
 TRAITS = ('milk', 'fat', 'protein', 'scs')
 
 
@@ -120,8 +120,9 @@ def ymean(tab, trait: int, dim: int, mrd: int, hratio: np.ndarray) -> float:
     return total / (end - begin + 1) * hratio[trait]
 
 
-def binsort(values: list) -> list:
-    return sorted(values)
+def mirrored(lower: np.ndarray) -> np.ndarray:
+    """The symmetric matrix BESTPRED builds: the lower triangle as computed, the upper its mirror image."""
+    return np.tril(lower) + np.tril(lower, -1).T
 
 
 def adjust3x(ntd, dim, length, yearfr, parity, xmilk, meanyld, use3X, maxlen):
@@ -163,7 +164,7 @@ def adjust3x(ntd, dim, length, yearfr, parity, xmilk, meanyld, use3X, maxlen):
             ntd2 += 1
         for j in range(4):
             test3x[j, i] = float(adj3x[j]) if xmilk[i] > 2 else 1.0
-    dimsort[:ntd2] = binsort(dimsort[:ntd2])
+    dimsort[:ntd2] = sorted(dimsort[:ntd2])
     if ntd2 == 0 or dimsort[0] > maxlen or dimsort[0] <= 0:
         return test3x, fact3x, part3x
     a3x = np.ones(4)
@@ -289,8 +290,6 @@ def bestpred(test_days: list, herdavg, agefac, cowid: str = 'H', fresh: str = '2
     bump = np.zeros(4)
     ntests = np.zeros(4, dtype=int)
     daily_bp = np.full((2, 4, maxlen + 1), -999.0)
-    grafall = np.zeros((2, 4, maxlen + 1))
-    part = 1
 
     def usable(i):
         return 1 <= dim[i] <= maxlen and dimvec[dim[i]] == i + 1
@@ -326,23 +325,8 @@ def bestpred(test_days: list, herdavg, agefac, cowid: str = 'H', fresh: str = '2
         for i in range(ntd):
             if not usable(i):
                 continue
-            if sample[i] > xmilk[i]:
-                sample[i] = xmilk[i]
-            if mrd[i] > 1:
-                weigh[i] = xmilk[i]
             for j in range(4):
-                if weigh[i] < 1:
-                    yld[j, i] = 0.
-                if sample[i] < 1:
-                    yld[1, i] = 0.
-                    yld[2, i] = 0.
-                    if yld[3, i] > 0.:
-                        sample[i] = 1
-                if yld[j, i] <= 0.:
-                    continue
-                if j in (1, 2):
-                    yld[j, i] = yld[0, i] * yld[j, i] / 100.
-                if j + 1 > s.mtrait or len(obs) == MAXY:
+                if not edit(i, j) or j + 1 > s.mtrait:
                     continue
                 ntests[j] += 1
                 if j == 0:
@@ -358,30 +342,21 @@ def bestpred(test_days: list, herdavg, agefac, cowid: str = 'H', fresh: str = '2
             partrec = np.zeros(4)
         else:
             dev = np.array(dev)
-            var = np.zeros((size, size))
-            for a in range(size):
-                for b in range(a + 1):
-                    ja, jb = obs[a].trait, obs[b].trait
-                    var[a, b] = var[b, a] = (vary(obs[a], obs[b], tab.sd, lacn) * varfac[ja] * varfac[jb]
-                                             / (agefac[ja] * agefac[jb]))
+            od = ObsDays(obs)
+            trait_of = od.trait
+            vf, af = varfac[trait_of], agefac[trait_of]
+            var = mirrored(vary_matrix(od, tab.sd, lacn) * vf[:, None] * vf[None, :] / (af[:, None] * af[None, :]))
             vinv = np.linalg.inv(var)
-            trait_of = np.array([o.trait for o in obs])
-            cov = {}
-            for e in (305, 365, laclen):
-                cov[e] = np.array([[covary(tab, k, o.trait, o.dim, e, o.mrd, 1) for o in obs] for k in range(4)])
-                cov[e] *= varfac[trait_of] * varfac[:, None] / agefac[trait_of]
-            dcov = np.array([[covary(tab, k, o.trait, o.dim, 305, o.mrd, 2) for o in obs] for k in range(4)])
-            dcov *= varfac[trait_of] * varfac[:, None] / agefac[trait_of]
-            raw = np.array([vary_true_days(o, tab.sd, lacn, maxlen) for o in obs])  # (size, 4, maxlen+1)
+            scale = vf * varfac[:, None] / af  # (4, size): lactation trait k with each observation
+            cov = {e: covary(tab.covari[e], od) * scale for e in (305, 365, laclen)}
+            dcov = covary(tab.covd, od) * scale
+            raw = vary_true_days(od, tab.sd, lacn, maxlen)  # (size, 4, maxlen+1)
             covsum = (raw[:, :, 1:length + 1].sum(axis=2).T * varfac[trait_of] * varfac[:, None] / agefac[trait_of])
-            multi = {e: cov[e] @ vinv @ dev for e in (305, 365)}
-            multi[laclen] = multi.get(laclen, cov[laclen] @ vinv @ dev) if laclen in (305, 365) else \
-                cov[laclen] @ vinv @ dev
+            multi = {e: cov[e] @ vinv @ dev for e in cov}
             vari305 = cov[305] @ vinv @ cov[305].T
             for j in range(s.mtrait):
                 curves = raw[:, j, :].T * varfac[trait_of] * varfac[j] / (agefac[trait_of] * agefac[j])
                 graph = curves @ vinv @ dev
-                grafall[0, j, 1:] = graph[1:]
                 daily_bp[0, j, 1:] = graph[1:]
             partrec = covsum @ vinv @ dev
             persist = dcov @ vinv @ dev
@@ -390,7 +365,7 @@ def bestpred(test_days: list, herdavg, agefac, cowid: str = 'H', fresh: str = '2
             yldvec[0, l] = multi[305][l] + herd305[0, l]
             yldvec[0, 4 + l] = multi[365][l] + herd365[0, l]
             yldvec[0, 8 + l] = multi[laclen][l] + herd999[0, l]
-            if part == 0 or s.mtrait < l + 1 or length == 0:
+            if s.mtrait < l + 1 or length == 0:
                 yldvec[0, 12 + l] = 0.
             else:
                 yldvec[0, 12 + l] = partrec[l] + tab.meanyld[l, length] * hratio[l]
@@ -409,8 +384,6 @@ def bestpred(test_days: list, herdavg, agefac, cowid: str = 'H', fresh: str = '2
             for i in range(ntd):
                 if not usable(i) or not edit(i, j):
                     continue
-                if len(obs) == MAXY:
-                    continue
                 ntests[j] += 1
                 if j == 0:
                     ntests[0] += mrd[i] - 1
@@ -418,10 +391,8 @@ def bestpred(test_days: list, herdavg, agefac, cowid: str = 'H', fresh: str = '2
                 dev.append(deviation(i, j))
                 order.append(i)
             size = len(obs)
-            var = np.zeros((size, size))
-            for a in range(size):
-                for b in range(a + 1):
-                    var[a, b] = var[b, a] = vary(obs[a], obs[b], tab.sd, lacn) * varfac[j] ** 2 / agefac[j] ** 2
+            od = ObsDays(obs)
+            var = mirrored(vary_matrix(od, tab.sd, lacn) * varfac[j] ** 2 / agefac[j] ** 2)
             for a, i in enumerate(order):
                 zdev[i] = dev[a] * 305 / (np.float64(X305[j]) * np.sqrt(var[a, a]))
             # Bumpiness: changes between successive test days against their expected size.
@@ -446,15 +417,13 @@ def bestpred(test_days: list, herdavg, agefac, cowid: str = 'H', fresh: str = '2
             else:
                 dev = np.array(dev)
                 vinv = np.linalg.inv(var)
-                cov = {e: np.array([covary(tab, j, j, o.dim, e, o.mrd, 1) for o in obs]) * varfac[j] ** 2 / agefac[j]
-                       for e in (305, 365, laclen)}
-                dcov = np.array([covary(tab, j, j, o.dim, 305, o.mrd, 2) for o in obs]) * varfac[j] ** 2 / agefac[j]
-                raw = np.array([vary_true_days(o, tab.sd, lacn, maxlen)[j] for o in obs])  # (size, maxlen+1)
+                cov = {e: covary(tab.covari[e], od)[j] * varfac[j] ** 2 / agefac[j] for e in (305, 365, laclen)}
+                dcov = covary(tab.covd, od)[j] * varfac[j] ** 2 / agefac[j]
+                raw = vary_true_days(od, tab.sd, lacn, maxlen, traits=(j,))[:, 0]  # (size, maxlen+1)
                 single = {e: cov[e] @ vinv @ dev for e in (305, 365, laclen)}
                 vari = cov[305] @ vinv @ cov[305]
                 curve = raw.T * varfac[j] ** 2 / agefac[j] ** 2
                 graph = curve @ vinv @ dev
-                grafall[0, j, 1:] = graph[1:]
                 daily_bp[0, j, 1:] = np.where(graph[1:] != 0., graph[1:], -999.)
                 covsum = raw[:, 1:length + 1].sum(axis=1) * varfac[j] ** 2 / agefac[j]
                 partial = covsum @ vinv @ dev
@@ -463,7 +432,7 @@ def bestpred(test_days: list, herdavg, agefac, cowid: str = 'H', fresh: str = '2
             yldvec[0, j] = single[305] + herd305[0, j]
             yldvec[0, 4 + j] = single[365] + herd365[0, j]
             yldvec[0, 8 + j] = single[laclen] + herd999[0, j]
-            if part == 0 or length == 0:
+            if length == 0:
                 yldvec[0, 12 + j] = 0.
             else:
                 yldvec[0, 12 + j] = partial + tab.meanyld[j, length] * hratio[j]
